@@ -1,0 +1,5 @@
+scenario              total ms no-slots ms slot share  ceiling   cost per slot (ms)
+prefill_b1_t4096      2861.027    2114.568      26.1%    1.35x   conv1d_prefill 46.038, gdn_prefill 521.119, gated_rmsnorm 11.000   (ms)
+prefill_b8_t512       2509.108    1816.704      27.6%    1.38x   conv1d_prefill 172.645, gdn_prefill 322.253, gated_rmsnorm 2.069   (ms)
+decode_b1_ctx512        38.443      21.221      44.8%    1.81x   conv1d_decode 2.192, gdn_decode 11.369, gated_rmsnorm 2.924   (ms/step)
+decode_b32_ctx256      101.828      68.133      33.1%    1.49x   conv1d_decode 2.690, gdn_decode 30.198, gated_rmsnorm 0.905   (ms/step)

@@ -4,6 +4,7 @@
 //   3. conv1d_prefill (K=4, register-shifted causal conv + exact conv_state)
 //   4. gdn_decode (H=16, D=128, split-K 2-warp register-resident state update)
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <math.h>
 
@@ -336,6 +337,110 @@ extern "C" int gdn_decode_launch(
         (const __nv_bfloat16*)qkv, (const __nv_bfloat16*)a, (const __nv_bfloat16*)b,
         (const float*)A_log, (const float*)dt_bias, (float*)state, (__nv_bfloat16*)out,
         B, H, D
+    );
+    return (int)cudaGetLastError();
+}
+
+// -----------------------------------------------------------------------------
+// 5. prepare_gdn_prefill: fuse split + l2norm + scale + g/beta + pad + transpose
+//    Outputs [B, H, T_pad, D] fp16 for q, k, v and [B, H, T_pad] fp32 for g, beta
+// -----------------------------------------------------------------------------
+__global__ void prepare_gdn_prefill_kernel(
+    const __nv_bfloat16* __restrict__ qkv,
+    const __nv_bfloat16* __restrict__ a_in,
+    const __nv_bfloat16* __restrict__ b_in,
+    const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias,
+    __half* __restrict__ q_out,
+    __half* __restrict__ k_out,
+    __half* __restrict__ v_out,
+    float* __restrict__ g_out,
+    float* __restrict__ beta_out,
+    int B, int T, int T_pad, int H, int D
+) {
+    const int t = blockIdx.x;
+    const int h = blockIdx.y;
+    const int b = blockIdx.z;
+    const int lane = threadIdx.x;   // 0..31, 4 elements per lane (D=128)
+
+    const size_t out_base = (((size_t)b * H + h) * T_pad + t) * D + lane * 4;
+    const size_t gb_idx = ((size_t)b * H + h) * T_pad + t;
+
+    if (t >= T) {
+        const uint2 zero_u2 = make_uint2(0, 0);
+        *reinterpret_cast<uint2*>(q_out + out_base) = zero_u2;
+        *reinterpret_cast<uint2*>(k_out + out_base) = zero_u2;
+        *reinterpret_cast<uint2*>(v_out + out_base) = zero_u2;
+        if (lane == 0) {
+            g_out[gb_idx] = 0.0f;
+            beta_out[gb_idx] = 0.0f;
+        }
+        return;
+    }
+
+    const int C = 3 * H * D;
+    const size_t in_base = ((size_t)b * T + t) * C + (size_t)h * D + lane * 4;
+    const uint2 q_u2 = *reinterpret_cast<const uint2*>(qkv + in_base);
+    const uint2 k_u2 = *reinterpret_cast<const uint2*>(qkv + in_base + (size_t)H * D);
+    const uint2 v_u2 = *reinterpret_cast<const uint2*>(qkv + in_base + (size_t)(2 * H) * D);
+
+    const __nv_bfloat162* q2 = reinterpret_cast<const __nv_bfloat162*>(&q_u2);
+    const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&k_u2);
+    const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&v_u2);
+
+    float2 qf0 = __bfloat1622float2(q2[0]), qf1 = __bfloat1622float2(q2[1]);
+    float2 kf0 = __bfloat1622float2(k2[0]), kf1 = __bfloat1622float2(k2[1]);
+    float2 vf0 = __bfloat1622float2(v2[0]), vf1 = __bfloat1622float2(v2[1]);
+
+    float q_ss = qf0.x * qf0.x + qf0.y * qf0.y + qf1.x * qf1.x + qf1.y * qf1.y;
+    float k_ss = kf0.x * kf0.x + kf0.y * kf0.y + kf1.x * kf1.x + kf1.y * kf1.y;
+    for (int off = 16; off > 0; off >>= 1) {
+        q_ss += __shfl_xor_sync(0xffffffffu, q_ss, off);
+        k_ss += __shfl_xor_sync(0xffffffffu, k_ss, off);
+    }
+
+    const float q_norm = rsqrtf(q_ss + 1e-6f) * (1.0f / sqrtf(128.0f));
+    const float k_norm = rsqrtf(k_ss + 1e-6f);
+
+    uint2 qo_u2, ko_u2, vo_u2;
+    __half2* qo2 = reinterpret_cast<__half2*>(&qo_u2);
+    __half2* ko2 = reinterpret_cast<__half2*>(&ko_u2);
+    __half2* vo2 = reinterpret_cast<__half2*>(&vo_u2);
+
+    qo2[0] = __floats2half2_rn(qf0.x * q_norm, qf0.y * q_norm);
+    qo2[1] = __floats2half2_rn(qf1.x * q_norm, qf1.y * q_norm);
+    ko2[0] = __floats2half2_rn(kf0.x * k_norm, kf0.y * k_norm);
+    ko2[1] = __floats2half2_rn(kf1.x * k_norm, kf1.y * k_norm);
+    vo2[0] = __floats2half2_rn(vf0.x, vf0.y);
+    vo2[1] = __floats2half2_rn(vf1.x, vf1.y);
+
+    *reinterpret_cast<uint2*>(q_out + out_base) = qo_u2;
+    *reinterpret_cast<uint2*>(k_out + out_base) = ko_u2;
+    *reinterpret_cast<uint2*>(v_out + out_base) = vo_u2;
+
+    if (lane == 0) {
+        const float a_val = __bfloat162float(a_in[((size_t)b * T + t) * H + h]);
+        const float b_val = __bfloat162float(b_in[((size_t)b * T + t) * H + h]);
+        const float x_sp = a_val + dt_bias[h];
+        const float sp = (x_sp > 20.0f) ? x_sp : log1pf(expf(x_sp));
+        g_out[gb_idx] = -expf(A_log[h]) * sp;
+        beta_out[gb_idx] = 1.0f / (1.0f + expf(-b_val));
+    }
+}
+
+extern "C" int prepare_gdn_prefill_launch(
+    const void* qkv, const void* a, const void* b,
+    const void* A_log, const void* dt_bias,
+    void* q_out, void* k_out, void* v_out, void* g_out, void* beta_out,
+    int B, int T, int T_pad, int H, int D, void* stream
+) {
+    dim3 block(32);
+    dim3 grid(T_pad, H, B);
+    prepare_gdn_prefill_kernel<<<grid, block, 0, (cudaStream_t)stream>>>(
+        (const __nv_bfloat16*)qkv, (const __nv_bfloat16*)a, (const __nv_bfloat16*)b,
+        (const float*)A_log, (const float*)dt_bias,
+        (__half*)q_out, (__half*)k_out, (__half*)v_out, (float*)g_out, (float*)beta_out,
+        B, T, T_pad, H, D
     );
     return (int)cudaGetLastError();
 }

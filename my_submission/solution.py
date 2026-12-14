@@ -11,6 +11,7 @@ from gdnbench import reference
 from gdnbench.cuda import load_cuda, ptr, stream
 from gdnbench.backbone import SlotBackbone
 from gdnbench.slots import Slots
+from gdn_prefill_triton import gdn_prefill_triton
 
 _CU_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels.cu")
 _lib = load_cuda([_CU_PATH], name="iicpc_gdn_kernels")
@@ -19,6 +20,7 @@ _lib.gated_rmsnorm_launch.restype = ctypes.c_int
 _lib.conv1d_decode_launch.restype = ctypes.c_int
 _lib.conv1d_prefill_launch.restype = ctypes.c_int
 _lib.gdn_decode_launch.restype = ctypes.c_int
+_lib.prepare_gdn_prefill_launch.restype = ctypes.c_int
 
 
 def conv1d_prefill(x, weight):
@@ -51,9 +53,20 @@ def conv1d_decode(x, conv_state, weight):
     return y
 
 
+def _prepare_gdn_prefill(qkv, a, b, A_log, dt_bias, q_h, k_h, v_h, g_f, beta_f, B, T, T_pad, H, D):
+    err = _lib.prepare_gdn_prefill_launch(
+        ptr(qkv), ptr(a), ptr(b), ptr(A_log), ptr(dt_bias),
+        ptr(q_h), ptr(k_h), ptr(v_h), ptr(g_f), ptr(beta_f),
+        ctypes.c_int(B), ctypes.c_int(T), ctypes.c_int(T_pad),
+        ctypes.c_int(H), ctypes.c_int(D), stream(),
+    )
+    if err:
+        raise RuntimeError(f"prepare_gdn_prefill CUDA error {err}")
+
+
 def gdn_prefill(qkv, a, b, A_log, dt_bias):
     """qkv [B,T,C] bf16, a/b [B,T,H] bf16, A_log/dt_bias [H] fp32 -> (o [B,T,H,D] bf16, state [B,H,D,D] fp32)."""
-    return reference.gdn_prefill(qkv, a, b, A_log, dt_bias)
+    return gdn_prefill_triton(qkv, a, b, A_log, dt_bias, _prepare_gdn_prefill)
 
 
 def gdn_decode(qkv, a, b, A_log, dt_bias, state):

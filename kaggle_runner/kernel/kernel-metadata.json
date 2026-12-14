@@ -1,0 +1,17 @@
+{
+  "id": "srishnth/iicpc-gdn-t4-runner",
+  "title": "iicpc-gdn-t4-runner",
+  "code_file": "run_eval.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "dataset_sources": [
+    "srishnth/iicpc-gdn-kernels-code"
+  ],
+  "competition_sources": [],
+  "kernel_sources": [],
+  "model_sources": []
+}

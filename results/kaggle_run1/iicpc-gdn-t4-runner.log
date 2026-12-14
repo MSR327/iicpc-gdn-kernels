@@ -1,0 +1,45 @@
+[{"stream_name":"stdout","time":1.074933501,"data":"\n"}
+,{"stream_name":"stdout","time":1.074976561,"data":"\u003e\u003e\u003e RUN: nvidia-smi\n"}
+,{"stream_name":"stdout","time":1.109044785,"data":"Mon Dec 14 09:41:05 2026       \n"}
+,{"stream_name":"stdout","time":1.109066471,"data":"+-----------------------------------------------------------------------------------------+\n"}
+,{"stream_name":"stdout","time":1.109071232,"data":"| NVIDIA-SMI 580.178.04             Driver Version: 580.178.04     CUDA Version: 13.0     |\n"}
+,{"stream_name":"stdout","time":1.109075486,"data":"+-----------------------------------------+------------------------+----------------------+\n"}
+,{"stream_name":"stdout","time":1.109079462,"data":"| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |\n"}
+,{"stream_name":"stdout","time":1.109083391,"data":"| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |\n"}
+,{"stream_name":"stdout","time":1.109087194,"data":"|                                         |                        |               MIG M. |\n"}
+,{"stream_name":"stdout","time":1.109091531,"data":"|=========================================+========================+======================|\n"}
+,{"stream_name":"stdout","time":1.158814132,"data":"|   0  Tesla T4                       Off |   00000000:00:04.0 Off |                    0 |\n"}
+,{"stream_name":"stdout","time":1.158835587,"data":"| N/A   59C    P8             11W /   70W |       0MiB /  15360MiB |      0%      Default |\n"}
+,{"stream_name":"stdout","time":1.158840589,"data":"|                                         |                        |                  N/A |\n"}
+,{"stream_name":"stdout","time":1.158844836,"data":"+-----------------------------------------+------------------------+----------------------+\n"}
+,{"stream_name":"stdout","time":1.158848885,"data":"|   1  Tesla T4                       Off |   00000000:00:05.0 Off |                    0 |\n"}
+,{"stream_name":"stdout","time":1.158852833,"data":"| N/A   58C    P8             11W /   70W |       0MiB /  15360MiB |      0%      Default |\n"}
+,{"stream_name":"stdout","time":1.158856785,"data":"|                                         |                        |                  N/A |\n"}
+,{"stream_name":"stdout","time":1.158860868,"data":"+-----------------------------------------+------------------------+----------------------+\n"}
+,{"stream_name":"stdout","time":1.159852664,"data":"\n"}
+,{"stream_name":"stdout","time":1.159874532,"data":"+-----------------------------------------------------------------------------------------+\n"}
+,{"stream_name":"stdout","time":1.15988056,"data":"| Processes:                                                                              |\n"}
+,{"stream_name":"stdout","time":1.159885805,"data":"|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |\n"}
+,{"stream_name":"stdout","time":1.159891061,"data":"|        ID   ID                                                               Usage      |\n"}
+,{"stream_name":"stdout","time":1.159913894,"data":"|=========================================================================================|\n"}
+,{"stream_name":"stdout","time":1.161524153,"data":"|  No running processes found                                                             |\n"}
+,{"stream_name":"stdout","time":1.161538463,"data":"+-----------------------------------------------------------------------------------------+\n"}
+,{"stream_name":"stdout","time":8.584085818,"data":"PyTorch: 2.11.0+cu130, CUDA: 13.0, Device: Tesla T4\n"}
+,{"stream_name":"stderr","time":8.586143442000001,"data":"Traceback (most recent call last):\n"}
+,{"stream_name":"stderr","time":8.586726687,"data":"  File \"/kaggle/src/script.py\", line 68, in \u003cmodule\u003e\n"}
+,{"stream_name":"stderr","time":8.586744262,"data":"    main()\n"}
+,{"stream_name":"stderr","time":8.586748822,"data":"    ~~~~^^\n"}
+,{"stream_name":"stderr","time":8.586752341,"data":"  File \"/kaggle/src/script.py\", line 27, in main\n"}
+,{"stream_name":"stderr","time":8.586756234,"data":"    shutil.copytree(INPUT_DIR, WORK_DIR)\n"}
+,{"stream_name":"stderr","time":8.586759959,"data":"    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^\n"}
+,{"stream_name":"stderr","time":8.586763327,"data":"  File \"/usr/lib/python3.13/shutil.py\", line 591, in copytree\n"}
+,{"stream_name":"stderr","time":8.586767035,"data":"    with os.scandir(src) as itr:\n"}
+,{"stream_name":"stderr","time":8.586770526,"data":"         ~~~~~~~~~~^^^^^\n"}
+,{"stream_name":"stderr","time":8.58677401,"data":"FileNotFoundError: [Errno 2] No such file or directory: '/kaggle/input/iicpc-gdn-kernels-code'\n"}
+,{"stream_name":"stderr","time":13.44752376,"data":"/usr/local/lib/python3.13/dist-packages/mistune.py:435: SyntaxWarning: invalid escape sequence '\\|'\n"}
+,{"stream_name":"stderr","time":13.447550851999999,"data":"  cells[i][c] = re.sub('\\\\\\\\\\|', '|', cell)\n"}
+,{"stream_name":"stderr","time":13.694132816,"data":"/usr/local/lib/python3.13/dist-packages/nbconvert/filters/filter_links.py:36: SyntaxWarning: invalid escape sequence '\\_'\n"}
+,{"stream_name":"stderr","time":13.694162221,"data":"  text = re.sub(r'_', '\\_', text) # Escape underscores in display text\n"}
+,{"stream_name":"stderr","time":14.505272107,"data":"[NbConvertApp] Converting notebook __script__.ipynb to html\n"}
+,{"stream_name":"stderr","time":15.449787158,"data":"[NbConvertApp] Writing 285734 bytes to __results__.html\n"}
+]
