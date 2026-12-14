@@ -1,4 +1,10 @@
-"""Chunkwise-parallel Gated DeltaNet prefill in Triton (Turing FP16 tensor cores + FP32 accumulation)."""
+"""Chunkwise-parallel Gated DeltaNet prefill:
+1. CUDA prepare_gdn_prefill -> q, k, v (fp16), g, beta (fp32)
+2. Triton _chunk_prep_attn_kernel (K_BLOCK=64, low register pressure) -> A, attn, qd, kd, vb, kbe, gc_last
+3. Triton _solve_tril_64x64_kernel (only T_inv) -> T_inv (fp16)
+4. cuBLAS fp16 matmul -> u = T_inv @ vb, w = T_inv @ kbe
+5. Triton _chunk_state_fwd_kernel (V_BLOCK=32, K_BLOCK=64, zero register spill) -> o, state
+"""
 import torch
 import triton
 import triton.language as tl
@@ -11,13 +17,12 @@ def _chunk_prep_attn_kernel(
     q_ptr, k_ptr, v_ptr, g_ptr, beta_ptr,
     A_ptr, attn_ptr, qd_ptr, kd_ptr, vb_ptr, kbe_ptr, gc_last_ptr,
     T_pad, n_chunks,
-    D: tl.constexpr, C: tl.constexpr,
+    D: tl.constexpr, C: tl.constexpr, K_BLK: tl.constexpr,
 ):
     c_idx = tl.program_id(0)
     bh = tl.program_id(1)
 
     t_offs = c_idx * C + tl.arange(0, C)
-    d_offs = tl.arange(0, D)
     i_offs = tl.arange(0, C)
 
     gb_base = bh * T_pad + t_offs
@@ -25,42 +30,44 @@ def _chunk_prep_attn_kernel(
     beta_val = tl.load(beta_ptr + gb_base)
     gc = tl.cumsum(g_val, axis=0)
 
-    # Store gc_last = gc[C-1]
     gc_last = tl.sum(tl.where(i_offs == C - 1, gc, 0.0), axis=0)
     tl.store(gc_last_ptr + bh * n_chunks + c_idx, gc_last)
 
-    # Load q, k, v [C, D] fp16
-    qkv_base = (bh * T_pad + t_offs[:, None]) * D + d_offs[None, :]
-    q = tl.load(q_ptr + qkv_base)
-    k = tl.load(k_ptr + qkv_base)
-    v = tl.load(v_ptr + qkv_base)
-
-    # Decayed qd, kd and scaled vb, kbe
     exp_gc = tl.exp(gc)
     exp_gc_diff = tl.exp(gc_last - gc)
-    qd = (q.to(tl.float32) * exp_gc[:, None]).to(tl.float16)
-    kd = (k.to(tl.float32) * exp_gc_diff[:, None]).to(tl.float16)
-    vb = (v.to(tl.float32) * beta_val[:, None]).to(tl.float16)
-    kbe = (k.to(tl.float32) * (beta_val * exp_gc)[:, None]).to(tl.float16)
 
-    tl.store(qd_ptr + qkv_base, qd)
-    tl.store(kd_ptr + qkv_base, kd)
-    tl.store(vb_ptr + qkv_base, vb)
-    tl.store(kbe_ptr + qkv_base, kbe)
+    A_acc = tl.zeros([C, C], dtype=tl.float32)
+    attn_acc = tl.zeros([C, C], dtype=tl.float32)
 
-    # Decay matrix [C, C]
+    # Loop over D in K_BLK=64 chunks to keep register usage tiny
+    for k0 in range(0, D, K_BLK):
+        d_offs = k0 + tl.arange(0, K_BLK)
+        qkv_base = (bh * T_pad + t_offs[:, None]) * D + d_offs[None, :]
+        q = tl.load(q_ptr + qkv_base)
+        k = tl.load(k_ptr + qkv_base)
+        v = tl.load(v_ptr + qkv_base)
+
+        qd = (q.to(tl.float32) * exp_gc[:, None]).to(tl.float16)
+        kd = (k.to(tl.float32) * exp_gc_diff[:, None]).to(tl.float16)
+        vb = (v.to(tl.float32) * beta_val[:, None]).to(tl.float16)
+        kbe = (k.to(tl.float32) * (beta_val * exp_gc)[:, None]).to(tl.float16)
+        kb = (k.to(tl.float32) * beta_val[:, None]).to(tl.float16)
+
+        tl.store(qd_ptr + qkv_base, qd)
+        tl.store(kd_ptr + qkv_base, kd)
+        tl.store(vb_ptr + qkv_base, vb)
+        tl.store(kbe_ptr + qkv_base, kbe)
+
+        A_acc += tl.dot(kb, tl.trans(k))
+        attn_acc += tl.dot(q, tl.trans(k))
+
     diff = gc[:, None] - gc[None, :]
     causal_le = i_offs[:, None] >= i_offs[None, :]
     causal_lt = i_offs[:, None] > i_offs[None, :]
     decay = tl.where(causal_le, tl.exp(tl.where(causal_le, diff, 0.0)), 0.0)
 
-    # A = (k * beta) @ k^T * decay (strictly lower triangular)
-    kb = (k.to(tl.float32) * beta_val[:, None]).to(tl.float16)
-    A = tl.dot(kb, tl.trans(k)) * decay
-    A = tl.where(causal_lt, A, 0.0)
-
-    # attn = (q @ k^T) * decay (lower triangular)
-    attn = (tl.dot(q, tl.trans(k)) * decay).to(tl.float16)
+    A = tl.where(causal_lt, A_acc * decay, 0.0)
+    attn = (attn_acc * decay).to(tl.float16)
 
     mat_base = ((bh * n_chunks + c_idx) * C + i_offs[:, None]) * C + i_offs[None, :]
     tl.store(A_ptr + mat_base, A)
@@ -71,7 +78,6 @@ def _chunk_prep_attn_kernel(
 def _invert_16x16_diag(A_ptr, base_offset, r0, c0):
     offs_i = tl.arange(0, 16)
     offs_j = tl.arange(0, 16)
-    # Load 16x16 block at (r0, c0)
     ptrs = A_ptr + base_offset + (r0 + offs_i[:, None]) * 64 + (c0 + offs_j[None, :])
     L = tl.load(ptrs)
     L = tl.where(offs_i[:, None] > offs_j[None, :], L, 0.0)
@@ -85,80 +91,60 @@ def _invert_16x16_diag(A_ptr, base_offset, r0, c0):
 
 
 @triton.jit
-def _solve_tril_and_uw_kernel(
-    A_ptr, vb_ptr, kbe_ptr, u_ptr, w_ptr,
-    T_pad, n_chunks,
-    D: tl.constexpr,
-):
+def _solve_tril_64x64_kernel(A_ptr, T_ptr, n_chunks):
     c_idx = tl.program_id(0)
     bh = tl.program_id(1)
-    base_A = (bh * n_chunks + c_idx) * 64 * 64
+    base = (bh * n_chunks + c_idx) * 64 * 64
 
-    # 1. Invert four 16x16 diagonal blocks in fp32
-    T00 = _invert_16x16_diag(A_ptr, base_A, 0, 0)
-    T11 = _invert_16x16_diag(A_ptr, base_A, 16, 16)
-    T22 = _invert_16x16_diag(A_ptr, base_A, 32, 32)
-    T33 = _invert_16x16_diag(A_ptr, base_A, 48, 48)
+    T00 = _invert_16x16_diag(A_ptr, base, 0, 0).to(tl.float16)
+    T11 = _invert_16x16_diag(A_ptr, base, 16, 16).to(tl.float16)
+    T22 = _invert_16x16_diag(A_ptr, base, 32, 32).to(tl.float16)
+    T33 = _invert_16x16_diag(A_ptr, base, 48, 48).to(tl.float16)
 
     o16_i = tl.arange(0, 16)
     o16_j = tl.arange(0, 16)
-    A10 = tl.load(A_ptr + base_A + (16 + o16_i[:, None]) * 64 + o16_j[None, :])
-    A32 = tl.load(A_ptr + base_A + (48 + o16_i[:, None]) * 64 + (32 + o16_j[None, :]))
 
-    # 2. Merge 16x16 -> 32x32
-    T10 = -tl.dot(T11.to(tl.float16), tl.dot(A10.to(tl.float16), T00.to(tl.float16)).to(tl.float16))
-    T32 = -tl.dot(T33.to(tl.float16), tl.dot(A32.to(tl.float16), T22.to(tl.float16)).to(tl.float16))
+    A10 = tl.load(A_ptr + base + (16 + o16_i[:, None]) * 64 + o16_j[None, :]).to(tl.float16)
+    A32 = tl.load(A_ptr + base + (48 + o16_i[:, None]) * 64 + (32 + o16_j[None, :])).to(tl.float16)
 
-    # Assemble 32x32 T01 and T23 in registers via 16x16 blocks of A_23_01
-    A20 = tl.load(A_ptr + base_A + (32 + o16_i[:, None]) * 64 + o16_j[None, :])
-    A21 = tl.load(A_ptr + base_A + (32 + o16_i[:, None]) * 64 + (16 + o16_j[None, :]))
-    A30 = tl.load(A_ptr + base_A + (48 + o16_i[:, None]) * 64 + o16_j[None, :])
-    A31 = tl.load(A_ptr + base_A + (48 + o16_i[:, None]) * 64 + (16 + o16_j[None, :]))
+    T10 = (-tl.dot(T11, tl.dot(A10, T00).to(tl.float16))).to(tl.float16)
+    T32 = (-tl.dot(T33, tl.dot(A32, T22).to(tl.float16))).to(tl.float16)
 
-    # M20 = A20 @ T00 + A21 @ T10 ; M21 = A21 @ T11
-    M20 = (tl.dot(A20.to(tl.float16), T00.to(tl.float16)) + tl.dot(A21.to(tl.float16), T10.to(tl.float16))).to(tl.float16)
-    M21 = tl.dot(A21.to(tl.float16), T11.to(tl.float16)).to(tl.float16)
-    M30 = (tl.dot(A30.to(tl.float16), T00.to(tl.float16)) + tl.dot(A31.to(tl.float16), T10.to(tl.float16))).to(tl.float16)
-    M31 = tl.dot(A31.to(tl.float16), T11.to(tl.float16)).to(tl.float16)
+    A20 = tl.load(A_ptr + base + (32 + o16_i[:, None]) * 64 + o16_j[None, :]).to(tl.float16)
+    A21 = tl.load(A_ptr + base + (32 + o16_i[:, None]) * 64 + (16 + o16_j[None, :])).to(tl.float16)
+    A30 = tl.load(A_ptr + base + (48 + o16_i[:, None]) * 64 + o16_j[None, :]).to(tl.float16)
+    A31 = tl.load(A_ptr + base + (48 + o16_i[:, None]) * 64 + (16 + o16_j[None, :])).to(tl.float16)
 
-    T20 = -tl.dot(T22.to(tl.float16), M20)
-    T21 = -tl.dot(T22.to(tl.float16), M21)
-    T30 = -(tl.dot(T32.to(tl.float16), M20) + tl.dot(T33.to(tl.float16), M30))
-    T31 = -(tl.dot(T32.to(tl.float16), M21) + tl.dot(T33.to(tl.float16), M31))
+    M20 = (tl.dot(A20, T00) + tl.dot(A21, T10)).to(tl.float16)
+    M21 = tl.dot(A21, T11).to(tl.float16)
+    M30 = (tl.dot(A30, T00) + tl.dot(A31, T10)).to(tl.float16)
+    M31 = tl.dot(A31, T11).to(tl.float16)
 
-    # 3. Compute u = T @ vb and w = T @ kbe in 16-row x 128-col blocks
-    d_offs = tl.arange(0, D)
-    base_vec = bh * T_pad + c_idx * 64
+    T20 = (-tl.dot(T22, M20)).to(tl.float16)
+    T21 = (-tl.dot(T22, M21)).to(tl.float16)
+    T30 = (-(tl.dot(T32, M20) + tl.dot(T33, M30))).to(tl.float16)
+    T31 = (-(tl.dot(T32, M21) + tl.dot(T33, M31))).to(tl.float16)
 
-    vb0 = tl.load(vb_ptr + (base_vec + o16_i[:, None]) * D + d_offs[None, :])
-    vb1 = tl.load(vb_ptr + (base_vec + 16 + o16_i[:, None]) * D + d_offs[None, :])
-    vb2 = tl.load(vb_ptr + (base_vec + 32 + o16_i[:, None]) * D + d_offs[None, :])
-    vb3 = tl.load(vb_ptr + (base_vec + 48 + o16_i[:, None]) * D + d_offs[None, :])
+    z16 = tl.zeros([16, 16], dtype=tl.float16)
+    tl.store(T_ptr + base + (0 + o16_i[:, None]) * 64 + (0 + o16_j[None, :]), T00)
+    tl.store(T_ptr + base + (0 + o16_i[:, None]) * 64 + (16 + o16_j[None, :]), z16)
+    tl.store(T_ptr + base + (0 + o16_i[:, None]) * 64 + (32 + o16_j[None, :]), z16)
+    tl.store(T_ptr + base + (0 + o16_i[:, None]) * 64 + (48 + o16_j[None, :]), z16)
 
-    u0 = tl.dot(T00.to(tl.float16), vb0)
-    u1 = tl.dot(T10.to(tl.float16), vb0) + tl.dot(T11.to(tl.float16), vb1)
-    u2 = tl.dot(T20.to(tl.float16), vb0) + tl.dot(T21.to(tl.float16), vb1) + tl.dot(T22.to(tl.float16), vb2)
-    u3 = tl.dot(T30.to(tl.float16), vb0) + tl.dot(T31.to(tl.float16), vb1) + tl.dot(T32.to(tl.float16), vb2) + tl.dot(T33.to(tl.float16), vb3)
+    tl.store(T_ptr + base + (16 + o16_i[:, None]) * 64 + (0 + o16_j[None, :]), T10)
+    tl.store(T_ptr + base + (16 + o16_i[:, None]) * 64 + (16 + o16_j[None, :]), T11)
+    tl.store(T_ptr + base + (16 + o16_i[:, None]) * 64 + (32 + o16_j[None, :]), z16)
+    tl.store(T_ptr + base + (16 + o16_i[:, None]) * 64 + (48 + o16_j[None, :]), z16)
 
-    tl.store(u_ptr + (base_vec + o16_i[:, None]) * D + d_offs[None, :], u0.to(tl.float16))
-    tl.store(u_ptr + (base_vec + 16 + o16_i[:, None]) * D + d_offs[None, :], u1.to(tl.float16))
-    tl.store(u_ptr + (base_vec + 32 + o16_i[:, None]) * D + d_offs[None, :], u2.to(tl.float16))
-    tl.store(u_ptr + (base_vec + 48 + o16_i[:, None]) * D + d_offs[None, :], u3.to(tl.float16))
+    tl.store(T_ptr + base + (32 + o16_i[:, None]) * 64 + (0 + o16_j[None, :]), T20)
+    tl.store(T_ptr + base + (32 + o16_i[:, None]) * 64 + (16 + o16_j[None, :]), T21)
+    tl.store(T_ptr + base + (32 + o16_i[:, None]) * 64 + (32 + o16_j[None, :]), T22)
+    tl.store(T_ptr + base + (32 + o16_i[:, None]) * 64 + (48 + o16_j[None, :]), z16)
 
-    kb0 = tl.load(kbe_ptr + (base_vec + o16_i[:, None]) * D + d_offs[None, :])
-    kb1 = tl.load(kbe_ptr + (base_vec + 16 + o16_i[:, None]) * D + d_offs[None, :])
-    kb2 = tl.load(kbe_ptr + (base_vec + 32 + o16_i[:, None]) * D + d_offs[None, :])
-    kb3 = tl.load(kbe_ptr + (base_vec + 48 + o16_i[:, None]) * D + d_offs[None, :])
-
-    w0 = tl.dot(T00.to(tl.float16), kb0)
-    w1 = tl.dot(T10.to(tl.float16), kb0) + tl.dot(T11.to(tl.float16), kb1)
-    w2 = tl.dot(T20.to(tl.float16), kb0) + tl.dot(T21.to(tl.float16), kb1) + tl.dot(T22.to(tl.float16), kb2)
-    w3 = tl.dot(T30.to(tl.float16), kb0) + tl.dot(T31.to(tl.float16), kb1) + tl.dot(T32.to(tl.float16), kb2) + tl.dot(T33.to(tl.float16), kb3)
-
-    tl.store(w_ptr + (base_vec + o16_i[:, None]) * D + d_offs[None, :], w0.to(tl.float16))
-    tl.store(w_ptr + (base_vec + 16 + o16_i[:, None]) * D + d_offs[None, :], w1.to(tl.float16))
-    tl.store(w_ptr + (base_vec + 32 + o16_i[:, None]) * D + d_offs[None, :], w2.to(tl.float16))
-    tl.store(w_ptr + (base_vec + 48 + o16_i[:, None]) * D + d_offs[None, :], w3.to(tl.float16))
+    tl.store(T_ptr + base + (48 + o16_i[:, None]) * 64 + (0 + o16_j[None, :]), T30)
+    tl.store(T_ptr + base + (48 + o16_i[:, None]) * 64 + (16 + o16_j[None, :]), T31)
+    tl.store(T_ptr + base + (48 + o16_i[:, None]) * 64 + (32 + o16_j[None, :]), T32)
+    tl.store(T_ptr + base + (48 + o16_i[:, None]) * 64 + (48 + o16_j[None, :]), T33)
 
 
 @triton.jit
@@ -174,36 +160,43 @@ def _chunk_state_fwd_kernel(
     h = bh % H
 
     v_offs = v_tile * V_BLOCK + tl.arange(0, V_BLOCK)
-    k_offs = tl.arange(0, D)
+    k0_offs = tl.arange(0, 64)
+    k1_offs = 64 + tl.arange(0, 64)
     c_offs = tl.arange(0, C)
 
-    S = tl.zeros([D, V_BLOCK], dtype=tl.float32)
+    # Split S [128, V_BLOCK] into two [64, V_BLOCK] halves to stay under register budget
+    S0 = tl.zeros([64, V_BLOCK], dtype=tl.float32)
+    S1 = tl.zeros([64, V_BLOCK], dtype=tl.float32)
 
     for c_idx in range(n_chunks):
         t_offs = c_idx * C + c_offs
         row_base = bh * T_pad + t_offs[:, None]
 
         u_i = tl.load(u_ptr + row_base * D + v_offs[None, :]).to(tl.float32)
-        w_i = tl.load(w_ptr + row_base * D + k_offs[None, :])
-        qd_i = tl.load(qd_ptr + row_base * D + k_offs[None, :])
-        kd_i = tl.load(kd_ptr + row_base * D + k_offs[None, :])
-        attn_i = tl.load(attn_ptr + ((bh * n_chunks + c_idx) * C + c_offs[:, None]) * C + c_offs[None, :])
-        cd_i = tl.exp(tl.load(gc_last_ptr + bh * n_chunks + c_idx))
 
-        S_h = S.to(tl.float16)
-        vn = u_i - tl.dot(w_i, S_h)
+        w0 = tl.load(w_ptr + row_base * D + k0_offs[None, :])
+        w1 = tl.load(w_ptr + row_base * D + k1_offs[None, :])
+        vn = u_i - tl.dot(w0, S0.to(tl.float16)) - tl.dot(w1, S1.to(tl.float16))
         vn_h = vn.to(tl.float16)
-        o_i = tl.dot(qd_i, S_h) + tl.dot(attn_i, vn_h)
 
-        # Store o_out [B, T, H, D] bf16
+        qd0 = tl.load(qd_ptr + row_base * D + k0_offs[None, :])
+        qd1 = tl.load(qd_ptr + row_base * D + k1_offs[None, :])
+        attn_i = tl.load(attn_ptr + ((bh * n_chunks + c_idx) * C + c_offs[:, None]) * C + c_offs[None, :])
+        o_i = tl.dot(qd0, S0.to(tl.float16)) + tl.dot(qd1, S1.to(tl.float16)) + tl.dot(attn_i, vn_h)
+
         o_ptrs = o_ptr + (((b * T + t_offs[:, None]) * H + h) * D + v_offs[None, :])
         tl.store(o_ptrs, o_i.to(tl.bfloat16), mask=t_offs[:, None] < T)
 
-        S = S * cd_i + tl.dot(tl.trans(kd_i), vn_h)
+        cd_i = tl.exp(tl.load(gc_last_ptr + bh * n_chunks + c_idx))
+        kd0 = tl.load(kd_ptr + row_base * D + k0_offs[None, :])
+        kd1 = tl.load(kd_ptr + row_base * D + k1_offs[None, :])
+        S0 = S0 * cd_i + tl.dot(tl.trans(kd0), vn_h)
+        S1 = S1 * cd_i + tl.dot(tl.trans(kd1), vn_h)
 
-    # Store final state [B, H, D, D] fp32
-    s_ptrs = state_ptr + (bh * D + k_offs[:, None]) * D + v_offs[None, :]
-    tl.store(s_ptrs, S)
+    s0_ptrs = state_ptr + (bh * D + k0_offs[:, None]) * D + v_offs[None, :]
+    s1_ptrs = state_ptr + (bh * D + k1_offs[:, None]) * D + v_offs[None, :]
+    tl.store(s0_ptrs, S0)
+    tl.store(s1_ptrs, S1)
 
 
 def gdn_prefill_triton(qkv, a, b, A_log, dt_bias, prepare_fn):
@@ -233,19 +226,19 @@ def gdn_prefill_triton(qkv, a, b, A_log, dt_bias, prepare_fn):
     _chunk_prep_attn_kernel[(n_chunks, BH)](
         q_h, k_h, v_h, g_f, beta_f,
         A, attn, qd, kd, vb, kbe, gc_last,
-        T_pad, n_chunks, D=D, C=CHUNK, num_warps=4,
+        T_pad, n_chunks, D=D, C=CHUNK, K_BLK=64, num_warps=4,
     )
 
-    u = torch.empty_like(v_h)
-    w = torch.empty_like(k_h)
-    _solve_tril_and_uw_kernel[(n_chunks, BH)](
-        A, vb, kbe, u, w,
-        T_pad, n_chunks, D=D, num_warps=4,
-    )
+    T_inv = torch.empty((B, H, n_chunks, CHUNK, CHUNK), device=qkv.device, dtype=torch.float16)
+    _solve_tril_64x64_kernel[(n_chunks, BH)](A, T_inv, n_chunks, num_warps=4)
+
+    T_flat = T_inv.view(BH * n_chunks, CHUNK, CHUNK)
+    u = torch.bmm(T_flat, vb.view(BH * n_chunks, CHUNK, D)).view(B, H, T_pad, D)
+    w = torch.bmm(T_flat, kbe.view(BH * n_chunks, CHUNK, D)).view(B, H, T_pad, D)
 
     o_out = torch.empty((B, T, H, D), device=qkv.device, dtype=qkv.dtype)
     state_out = torch.empty((B, H, D, D), device=qkv.device, dtype=torch.float32)
-    V_BLOCK = 64
+    V_BLOCK = 32
     _chunk_state_fwd_kernel[(D // V_BLOCK, BH)](
         u, w, qd, kd, attn, gc_last,
         o_out, state_out,
