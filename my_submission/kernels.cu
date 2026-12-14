@@ -43,10 +43,10 @@ __global__ void gated_rmsnorm_kernel(
     const float r = rsqrtf(ss * (1.0f / 128.0f) + eps);
 
     float2 o0, o1;
-    o0.x = w_f4.x * xf0.x * r * (zf0.x / (1.0f + __expf(-zf0.x)));
-    o0.y = w_f4.y * xf0.y * r * (zf0.y / (1.0f + __expf(-zf0.y)));
-    o1.x = w_f4.z * xf1.x * r * (zf1.x / (1.0f + __expf(-zf1.x)));
-    o1.y = w_f4.w * xf1.y * r * (zf1.y / (1.0f + __expf(-zf1.y)));
+    o0.x = w_f4.x * xf0.x * r * (zf0.x / (1.0f + expf(-zf0.x)));
+    o0.y = w_f4.y * xf0.y * r * (zf0.y / (1.0f + expf(-zf0.y)));
+    o1.x = w_f4.z * xf1.x * r * (zf1.x / (1.0f + expf(-zf1.x)));
+    o1.y = w_f4.w * xf1.y * r * (zf1.y / (1.0f + expf(-zf1.y)));
 
     uint2 out_u2;
     __nv_bfloat162* out2 = reinterpret_cast<__nv_bfloat162*>(&out_u2);
@@ -105,7 +105,7 @@ __global__ void conv1d_decode_kernel(
               + __bfloat162float(new_st_bf[2]) * __bfloat162float(w_bf[2])
               + __bfloat162float(new_st_bf[3]) * __bfloat162float(w_bf[3]);
 
-    float silu = acc / (1.0f + __expf(-acc));
+    float silu = acc / (1.0f + expf(-acc));
     y[(size_t)b * C + c] = __float2bfloat16_rn(silu);
 }
 
@@ -155,7 +155,7 @@ __global__ void conv1d_prefill_kernel(
         const size_t idx = b_off + (size_t)t * C;
         const float x0 = __bfloat162float(x[idx]);
         const float acc = w0 * xm3 + w1 * xm2 + w2 * xm1 + w3 * x0;
-        const float silu = acc / (1.0f + __expf(-acc));
+        const float silu = acc / (1.0f + expf(-acc));
         y[idx] = __float2bfloat16_rn(silu);
         xm3 = xm2;
         xm2 = xm1;
@@ -442,5 +442,103 @@ extern "C" int prepare_gdn_prefill_launch(
         (__half*)q_out, (__half*)k_out, (__half*)v_out, (float*)g_out, (float*)beta_out,
         B, T, T_pad, H, D
     );
+    return (int)cudaGetLastError();
+}
+
+// -----------------------------------------------------------------------------
+// 6. rmsnorm_zc: x / rms(x) * (1 + w), bf16 x, w, y; supports D=128 and D=1024
+// -----------------------------------------------------------------------------
+__global__ void rmsnorm_zc_128_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    __nv_bfloat16* __restrict__ y,
+    int n_rows, float eps
+) {
+    const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= n_rows) return;
+
+    const size_t base = (size_t)row * 128 + lane * 4;
+    const uint2 x_u2 = *reinterpret_cast<const uint2*>(x + base);
+    const uint2 w_u2 = __ldg(reinterpret_cast<const uint2*>(w + lane * 4));
+    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&x_u2);
+    const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&w_u2);
+
+    float2 xf0 = __bfloat1622float2(x2[0]), xf1 = __bfloat1622float2(x2[1]);
+    float2 wf0 = __bfloat1622float2(w2[0]), wf1 = __bfloat1622float2(w2[1]);
+
+    float ss = xf0.x * xf0.x + xf0.y * xf0.y + xf1.x * xf1.x + xf1.y * xf1.y;
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
+    const float r = rsqrtf(ss * (1.0f / 128.0f) + eps);
+
+    uint2 out_u2;
+    __nv_bfloat162* out2 = reinterpret_cast<__nv_bfloat162*>(&out_u2);
+    out2[0] = __floats2bfloat162_rn(xf0.x * r * (1.0f + wf0.x), xf0.y * r * (1.0f + wf0.y));
+    out2[1] = __floats2bfloat162_rn(xf1.x * r * (1.0f + wf1.x), xf1.y * r * (1.0f + wf1.y));
+    *reinterpret_cast<uint2*>(y + base) = out_u2;
+}
+
+__global__ void rmsnorm_zc_1024_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    __nv_bfloat16* __restrict__ y,
+    int n_rows, float eps
+) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;   // 0..255 (8 warps, 4 elements each = 1024)
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    if (row >= n_rows) return;
+
+    const size_t base = (size_t)row * 1024 + tid * 4;
+    const uint2 x_u2 = *reinterpret_cast<const uint2*>(x + base);
+    const uint2 w_u2 = __ldg(reinterpret_cast<const uint2*>(w + tid * 4));
+    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&x_u2);
+    const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&w_u2);
+
+    float2 xf0 = __bfloat1622float2(x2[0]), xf1 = __bfloat1622float2(x2[1]);
+    float2 wf0 = __bfloat1622float2(w2[0]), wf1 = __bfloat1622float2(w2[1]);
+
+    float ss = xf0.x * xf0.x + xf0.y * xf0.y + xf1.x * xf1.x + xf1.y * xf1.y;
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
+
+    __shared__ float s_warp[8];
+    if (lane == 0) s_warp[warp_id] = ss;
+    __syncthreads();
+
+    float total = 0.0f;
+    if (warp_id == 0) {
+        total = (lane < 8) ? s_warp[lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) total += __shfl_xor_sync(0xffffffffu, total, off);
+        if (lane == 0) s_warp[0] = rsqrtf(total * (1.0f / 1024.0f) + eps);
+    }
+    __syncthreads();
+    const float r = s_warp[0];
+
+    uint2 out_u2;
+    __nv_bfloat162* out2 = reinterpret_cast<__nv_bfloat162*>(&out_u2);
+    out2[0] = __floats2bfloat162_rn(xf0.x * r * (1.0f + wf0.x), xf0.y * r * (1.0f + wf0.y));
+    out2[1] = __floats2bfloat162_rn(xf1.x * r * (1.0f + wf1.x), xf1.y * r * (1.0f + wf1.y));
+    *reinterpret_cast<uint2*>(y + base) = out_u2;
+}
+
+extern "C" int rmsnorm_zc_launch(
+    const void* x, const void* w, void* y,
+    int n_rows, int D, float eps, void* stream
+) {
+    if (D == 1024) {
+        dim3 block(256);
+        dim3 grid(n_rows);
+        rmsnorm_zc_1024_kernel<<<grid, block, 0, (cudaStream_t)stream>>>(
+            (const __nv_bfloat16*)x, (const __nv_bfloat16*)w, (__nv_bfloat16*)y, n_rows, eps
+        );
+    } else {
+        const int rpb = (n_rows <= 64) ? 1 : 4;
+        dim3 block(32 * rpb);
+        dim3 grid((n_rows + rpb - 1) / rpb);
+        rmsnorm_zc_128_kernel<<<grid, block, 0, (cudaStream_t)stream>>>(
+            (const __nv_bfloat16*)x, (const __nv_bfloat16*)w, (__nv_bfloat16*)y, n_rows, eps
+        );
+    }
     return (int)cudaGetLastError();
 }

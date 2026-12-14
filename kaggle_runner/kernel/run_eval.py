@@ -53,9 +53,9 @@ def main():
     os.environ["GDN_MODEL_PATH"] = model_path
     print(f"Model cached at: {model_path}", flush=True)
 
-    # Fast test of gdn_prefill kernel (correctness + timing)
+    # Full evaluation: all 5 kernels + FastBackbone e2e
     rc = run(
-        [sys.executable, "evaluate.py", sub_dir, "--slots", "gdn_prefill", "--kernels-only", "--out", "/kaggle/working/score.json"],
+        [sys.executable, "evaluate.py", sub_dir, "--out", "/kaggle/working/score.json"],
         cwd=bench_dir,
         check=False,
     )

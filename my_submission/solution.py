@@ -9,9 +9,9 @@ import torch
 
 from gdnbench import reference
 from gdnbench.cuda import load_cuda, ptr, stream
-from gdnbench.backbone import SlotBackbone
 from gdnbench.slots import Slots
 from gdn_prefill_triton import gdn_prefill_triton
+from backbone_opt import FastBackbone
 
 _CU_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels.cu")
 _lib = load_cuda([_CU_PATH], name="iicpc_gdn_kernels")
@@ -21,6 +21,7 @@ _lib.conv1d_decode_launch.restype = ctypes.c_int
 _lib.conv1d_prefill_launch.restype = ctypes.c_int
 _lib.gdn_decode_launch.restype = ctypes.c_int
 _lib.prepare_gdn_prefill_launch.restype = ctypes.c_int
+_lib.rmsnorm_zc_launch.restype = ctypes.c_int
 
 
 def conv1d_prefill(x, weight):
@@ -98,7 +99,21 @@ def gated_rmsnorm(x, z, weight, eps):
     return y
 
 
-class Backbone(SlotBackbone):
+def _rmsnorm_zc(x, weight, eps):
+    D = x.shape[-1]
+    x_c = x.contiguous()
+    y = torch.empty_like(x_c)
+    n_rows = x_c.numel() // D
+    err = _lib.rmsnorm_zc_launch(
+        ptr(x_c), ptr(weight), ptr(y),
+        ctypes.c_int(n_rows), ctypes.c_int(D), ctypes.c_float(eps), stream(),
+    )
+    if err:
+        raise RuntimeError(f"rmsnorm_zc CUDA error {err}")
+    return y
+
+
+class Backbone(FastBackbone):
     def __init__(self, weights, dims):
-        my_kernels = Slots(conv1d_prefill, conv1d_decode, gdn_prefill, gdn_decode, gated_rmsnorm)
-        super().__init__(weights, dims, my_kernels)
+        super().__init__(weights, dims, rmsnorm_fn=_rmsnorm_zc)
+        self.set_slots(Slots(conv1d_prefill, conv1d_decode, gdn_prefill, gdn_decode, gated_rmsnorm))
