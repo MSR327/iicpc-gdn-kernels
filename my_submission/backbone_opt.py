@@ -14,6 +14,7 @@ class FastBackbone:
         self.dims = d = dims
         self.rmsnorm = rmsnorm_fn or rmsnorm_zc
         self.embed = weights["embed_tokens.weight"]
+        self.embed_h = self.embed.half().contiguous()
         self.device = self.embed.device
         self.dtype = self.embed.dtype
         self.final_norm = weights["norm.weight"]
@@ -24,13 +25,13 @@ class FastBackbone:
             gate_up = torch.cat(
                 [weights[p + "mlp.gate_proj.weight"], weights[p + "mlp.up_proj.weight"]],
                 dim=0,
-            ).contiguous()
+            ).half().contiguous()
             L = {
                 "type": t,
                 "in_norm": weights[p + "input_layernorm.weight"],
                 "post_norm": weights[p + "post_attention_layernorm.weight"],
                 "gate_up": gate_up,
-                "down": weights[p + "mlp.down_proj.weight"],
+                "down": weights[p + "mlp.down_proj.weight"].half().contiguous(),
             }
             if t == "linear_attention":
                 q = p + "linear_attn."
@@ -42,10 +43,10 @@ class FastBackbone:
                         weights[q + "in_proj_a.weight"],
                     ],
                     dim=0,
-                ).contiguous()
+                ).half().contiguous()
                 L.update(
                     qzba=qzba,
-                    out=weights[q + "out_proj.weight"],
+                    out=weights[q + "out_proj.weight"].half().contiguous(),
                     conv_w=weights[q + "conv1d.weight"].squeeze(1).contiguous(),
                     A_log=weights[q + "A_log"].float().contiguous(),
                     dt_bias=weights[q + "dt_bias"].float().contiguous(),
@@ -60,12 +61,12 @@ class FastBackbone:
                         weights[q + "v_proj.weight"],
                     ],
                     dim=0,
-                ).contiguous()
+                ).half().contiguous()
                 L.update(
                     qkv=qkv,
                     q_out_dim=weights[q + "q_proj.weight"].shape[0],
                     kv_out_dim=weights[q + "k_proj.weight"].shape[0],
-                    o=weights[q + "o_proj.weight"],
+                    o=weights[q + "o_proj.weight"].half().contiguous(),
                     q_norm=weights[q + "q_norm.weight"],
                     k_norm=weights[q + "k_norm.weight"],
                 )
@@ -101,7 +102,7 @@ class FastBackbone:
     def _gdn_prefill(self, i, L, x):
         d = self.dims
         B, T, _ = x.shape
-        qzba = F.linear(x, L["qzba"])
+        qzba = F.linear(x.half(), L["qzba"]).bfloat16()
         C = d.conv_dim
         Z_dim = d.lin_heads * d.lin_dv
         H = d.lin_heads
@@ -113,12 +114,12 @@ class FastBackbone:
         y = self.slots.gated_rmsnorm(
             o.reshape(-1, d.lin_dv).contiguous(), z.reshape(-1, d.lin_dv).contiguous(), L["norm_w"], d.eps
         )
-        return F.linear(y.reshape(B, T, -1), L["out"])
+        return F.linear(y.reshape(B, T, -1).half(), L["out"]).bfloat16()
 
     def _attn_prefill(self, i, L, x, cos, sin, T):
         d = self.dims
         B = x.shape[0]
-        qkv = F.linear(x, L["qkv"])
+        qkv = F.linear(x.half(), L["qkv"]).bfloat16()
         q_raw, k_raw, v_raw = qkv.split([L["q_out_dim"], L["kv_out_dim"], L["kv_out_dim"]], dim=-1)
         qg = q_raw.view(B, T, d.n_heads, 2 * d.head_dim)
         q, gate = qg.chunk(2, dim=-1)
@@ -133,11 +134,11 @@ class FastBackbone:
         self.k_cache[i][:, :, :T] = k
         self.v_cache[i][:, :, :T] = v
         out = F.scaled_dot_product_attention(
-            q, k, v, is_causal=True, enable_gqa=True, scale=d.head_dim ** -0.5
-        )
+            q.half(), k.half(), v.half(), is_causal=True, enable_gqa=True, scale=d.head_dim ** -0.5
+        ).bfloat16()
         out = out.transpose(1, 2).reshape(B, T, -1)
         out = out * torch.sigmoid(gate)
-        return F.linear(out, L["o"])
+        return F.linear(out.half(), L["o"]).bfloat16()
 
     @torch.no_grad()
     def prefill(self, input_ids: torch.Tensor, max_len: int) -> torch.Tensor:
@@ -165,12 +166,12 @@ class FastBackbone:
             h = r + x
             r = h
             x = self.rmsnorm(h, L["post_norm"], d.eps)
-            gu = F.linear(x, L["gate_up"])
+            gu = F.linear(x.half(), L["gate_up"])
             g_part, u_part = gu.chunk(2, dim=-1)
-            h = r + F.linear(F.silu(g_part) * u_part, L["down"])
+            h = r + F.linear(F.silu(g_part) * u_part, L["down"]).bfloat16()
 
         h = self.rmsnorm(h[:, -1:], self.final_norm, d.eps)
-        return F.linear(h, self.embed)[:, 0]
+        return F.linear(h.half(), self.embed_h)[:, 0]
 
     def _decode_step_impl(self, input_ids, pos_tensor, attn_mask, conv_cache, ssm_cache, k_cache, v_cache):
         d = self.dims
@@ -187,7 +188,7 @@ class FastBackbone:
             r = h
             x = self.rmsnorm(h, L["in_norm"], d.eps)
             if L["type"] == "linear_attention":
-                qzba = F.linear(x[:, 0], L["qzba"])
+                qzba = F.linear(x[:, 0].half(), L["qzba"]).bfloat16()
                 qkv, z, b, a = qzba.split([C, Z_dim, H, H], dim=-1)
                 q1 = self.slots.conv1d_decode(qkv.contiguous(), conv_cache[i], L["conv_w"])
                 o = self.slots.gdn_decode(
@@ -196,9 +197,9 @@ class FastBackbone:
                 y = self.slots.gated_rmsnorm(
                     o.reshape(-1, d.lin_dv).contiguous(), z.reshape(-1, d.lin_dv).contiguous(), L["norm_w"], d.eps
                 )
-                x = F.linear(y.reshape(B, 1, -1), L["out"])
+                x = F.linear(y.reshape(B, 1, -1).half(), L["out"]).bfloat16()
             else:
-                qkv = F.linear(x, L["qkv"])
+                qkv = F.linear(x.half(), L["qkv"]).bfloat16()
                 q_raw, k_raw, v_raw = qkv.split([L["q_out_dim"], L["kv_out_dim"], L["kv_out_dim"]], dim=-1)
                 qg = q_raw.view(B, 1, d.n_heads, 2 * d.head_dim)
                 q, gate = qg.chunk(2, dim=-1)
@@ -211,19 +212,19 @@ class FastBackbone:
                 k_cache[i].index_copy_(2, pos_tensor, k)
                 v_cache[i].index_copy_(2, pos_tensor, v)
                 out = F.scaled_dot_product_attention(
-                    q, k_cache[i], v_cache[i], attn_mask=attn_mask, enable_gqa=True, scale=d.head_dim ** -0.5
-                )
+                    q.half(), k_cache[i].half(), v_cache[i].half(), attn_mask=attn_mask, enable_gqa=True, scale=d.head_dim ** -0.5
+                ).bfloat16()
                 out = out.transpose(1, 2).reshape(B, 1, -1) * torch.sigmoid(gate)
-                x = F.linear(out, L["o"])
+                x = F.linear(out.half(), L["o"]).bfloat16()
             h = r + x
             r = h
             x = self.rmsnorm(h, L["post_norm"], d.eps)
-            gu = F.linear(x, L["gate_up"])
+            gu = F.linear(x.half(), L["gate_up"])
             g_part, u_part = gu.chunk(2, dim=-1)
-            h = r + F.linear(F.silu(g_part) * u_part, L["down"])
+            h = r + F.linear(F.silu(g_part) * u_part, L["down"]).bfloat16()
 
         h = self.rmsnorm(h, self.final_norm, d.eps)
-        return F.linear(h, self.embed)[:, 0]
+        return F.linear(h.half(), self.embed_h)[:, 0]
 
     @torch.no_grad()
     def decode(self, input_ids: torch.Tensor) -> torch.Tensor:
