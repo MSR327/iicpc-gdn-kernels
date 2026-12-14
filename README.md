@@ -25,7 +25,7 @@ Custom CUDA C++ (`kernels.cu`), WMMA Tensor-Core, and `Backbone` optimizations f
 - `my_submission/`: Complete submission package:
   - `solution.py`: Kernel wrappers (`_lib` CUDA loader) and `Backbone` entrypoint.
   - `kernels.cu`: Custom CUDA C++ & WMMA kernels (`conv1d_*`, `gdn_decode`, `gated_rmsnorm`, `tri_inv_64`, `chunk_fwd_h_wmma`, `fused_prep_decay_64`, `gqa_flash_decode`, `w8a16_gemv_g128`, `add_rmsnorm_zc_fp16`, `swiglu_fp16`, etc.).
-  - `gdn_prefill_triton.py`: Chunkwise-parallel GDN prefill orchestrator (`CHUNK=64`).
+  - `gdn_prefill.py`: Chunkwise-parallel GDN prefill orchestrator (`CHUNK=64`, pure CUDA + cuBLAS).
   - `backbone_opt.py`: `FastBackbone` with FP16 Tensor-Core projections, fused FP16 residual stream, Split-K GQA Flash-Decoding, bounded LRU CUDA Graph capture, OOM-safe prefill chunking, and `group_size=128` `W8A16` decode GEMV (`B <= 4`).
   - `docs/*.pdf`: One-page PDF method sheets for all 5 kernels (`conv1d_prefill.pdf`, `conv1d_decode.pdf`, `gdn_prefill.pdf`, `gdn_decode.pdf`, `gated_rmsnorm.pdf`) + `backbone.pdf`.
 - `docs/`: `decisions.md`, `presentation.md`, `progress_meet_dec14.md`, and LaTeX `.tex` sources (`docs/tex/`).

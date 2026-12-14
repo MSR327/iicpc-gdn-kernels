@@ -15,7 +15,7 @@
 \textbf{1. Algorithm \& Turing Hardware Constraints.}
 Following the WY chunkwise-parallel formulation ($C=64$, $D=128$, $H=16$), each sequence is split into $N = BH\lceil T/64\rceil$ chunks. Standard PyTorch (\texttt{solve\_triangular}) triggers slow FP32 MAGMA \texttt{trsm}, while monolithic Triton tiles ($64\times 128$) spill registers on Turing \texttt{sm\_75}. Our final pipeline splits the computation across custom CUDA C++, WMMA Tensor Cores, and cuBLAS FP16 batched GEMMs:
 
-\textbf{2. Final 5-Stage CUDA + cuBLAS Pipeline (\texttt{gdn\_prefill\_triton.py} + \texttt{kernels.cu}).}
+\textbf{2. Final 5-Stage CUDA + cuBLAS Pipeline (\texttt{gdn\_prefill.py} + \texttt{kernels.cu}).}
 \begin{itemize}
 \item \textbf{Stage 1 — Fused Prep \& Decay (\texttt{fused\_prep\_decay\_64\_kernel}):} 128 threads/chunk compute $q,k$ L2-norms, $g,\beta$, and 64-step prefix cumsum $g_c$ via 2-warp \texttt{\_\_shfl\_up\_sync}, emitting FP16 $q,k,q_d,k_d,k_\beta$, and packed \texttt{rhs}$=[v_\beta, k_{\beta}e^{g_c}]$ ($[N,64,256]$) in one HBM pass without intermediate $v_h, g, \beta$ buffers.
 \item \textbf{Stage 2 — Inter-key Gram GEMMs:} Two cuBLAS FP16 batched GEMMs (\texttt{bmm}) compute $A_{\text{raw}} = k_\beta k^\top$ and $qk_{\text{raw}} = q k^\top$ at 65 TFLOPS without materializing a $64\times 64$ FP32 decay tensor.

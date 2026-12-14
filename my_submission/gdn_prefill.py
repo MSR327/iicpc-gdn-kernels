@@ -10,7 +10,7 @@ import torch
 CHUNK = 64
 
 
-def gdn_prefill_triton(
+def gdn_prefill_cuda(
     qkv, a, b, A_log, dt_bias,
     fused_prep_decay_fn, tri_inv_fn, fwd_h_fn, causal_decay_fn, cast_transpose_fn,
 ):

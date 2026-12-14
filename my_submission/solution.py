@@ -6,7 +6,7 @@ import torch
 
 from gdnbench.cuda import load_cuda, ptr, stream
 from gdnbench.slots import Slots
-from gdn_prefill_triton import gdn_prefill_triton
+from gdn_prefill import gdn_prefill_cuda
 from backbone_opt import FastBackbone
 
 _CU_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels.cu")
@@ -16,7 +16,6 @@ _lib.gated_rmsnorm_launch.restype = ctypes.c_int
 _lib.conv1d_decode_launch.restype = ctypes.c_int
 _lib.conv1d_prefill_launch.restype = ctypes.c_int
 _lib.gdn_decode_launch.restype = ctypes.c_int
-_lib.prepare_gdn_prefill_launch.restype = ctypes.c_int
 _lib.rmsnorm_zc_launch.restype = ctypes.c_int
 _lib.tri_inv_64_launch.restype = ctypes.c_int
 _lib.chunk_fwd_h_wmma_launch.restype = ctypes.c_int
@@ -60,17 +59,6 @@ def conv1d_decode(x, conv_state, weight):
     if err:
         raise RuntimeError(f"conv1d_decode CUDA error {err}")
     return y
-
-
-def _prepare_gdn_prefill(qkv, a, b, A_log, dt_bias, q_h, k_h, v_h, g_f, beta_f, B, T, T_pad, H, D):
-    err = _lib.prepare_gdn_prefill_launch(
-        ptr(qkv), ptr(a), ptr(b), ptr(A_log), ptr(dt_bias),
-        ptr(q_h), ptr(k_h), ptr(v_h), ptr(g_f), ptr(beta_f),
-        ctypes.c_int(B), ctypes.c_int(T), ctypes.c_int(T_pad),
-        ctypes.c_int(H), ctypes.c_int(D), stream(),
-    )
-    if err:
-        raise RuntimeError(f"prepare_gdn_prefill CUDA error {err}")
 
 
 def _tri_inv_64(A_raw, gc, A_inv, N):
@@ -120,7 +108,7 @@ def _cast_transpose_o(o_h, o_out, B, T, T_pad, H, D):
 
 def gdn_prefill(qkv, a, b, A_log, dt_bias):
     """qkv [B,T,C] bf16, a/b [B,T,H] bf16, A_log/dt_bias [H] fp32 -> (o [B,T,H,D] bf16, state [B,H,D,D] fp32)."""
-    return gdn_prefill_triton(
+    return gdn_prefill_cuda(
         qkv, a, b, A_log, dt_bias,
         _fused_prep_decay_64, _tri_inv_64, _chunk_fwd_h_wmma, _causal_decay_fp16, _cast_transpose_o,
     )
