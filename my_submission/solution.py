@@ -1,27 +1,54 @@
-"""Submission template. Copy this directory, then replace the bodies below with your own kernels.
+"""Track B submission: CUDA C++ kernels for gated_rmsnorm, conv1d_decode, conv1d_prefill, and gdn_decode.
 
-Rules of the interface (full contracts in GDN_Kernel_Challenge.pdf, section 3):
-  * keep these exact function names and signatures;
-  * keep all five functions: the evaluator requires every one of them. Optimize any of them in place; a function you
-    leave as the baseline call is still evaluated, but shows no improvement;
-  * every input tensor is a contiguous CUDA tensor; don't modify inputs except the state marked "in place";
-  * launch your work on torch.cuda.current_stream().
-
-As given, every function just calls the baseline, so `python evaluate.py submission_template` reports ~1.0x.
+gdn_prefill currently delegates to reference.gdn_prefill (Phase 4 target).
 """
+import ctypes
+import os
+
 import torch
 
-from gdnbench import reference          # the baseline (= the reference); handy while you build your own kernels
+from gdnbench import reference
+from gdnbench.cuda import load_cuda, ptr, stream
+from gdnbench.backbone import SlotBackbone
+from gdnbench.slots import Slots
+
+_CU_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels.cu")
+_lib = load_cuda([_CU_PATH], name="iicpc_gdn_kernels")
+
+_lib.gated_rmsnorm_launch.restype = ctypes.c_int
+_lib.conv1d_decode_launch.restype = ctypes.c_int
+_lib.conv1d_prefill_launch.restype = ctypes.c_int
+_lib.gdn_decode_launch.restype = ctypes.c_int
 
 
 def conv1d_prefill(x, weight):
     """x [B,T,C] bf16, weight [C,K] bf16 -> (y [B,T,C] bf16, conv_state [B,C,K] bf16)."""
-    return reference.conv1d_prefill(x, weight)
+    B, T, C = x.shape
+    K = weight.shape[1]
+    assert K == 4 and x.is_contiguous() and weight.is_contiguous()
+    y = torch.empty_like(x)
+    conv_state = torch.empty((B, C, K), device=x.device, dtype=x.dtype)
+    err = _lib.conv1d_prefill_launch(
+        ptr(x), ptr(weight), ptr(y), ptr(conv_state),
+        ctypes.c_int(B), ctypes.c_int(T), ctypes.c_int(C), stream(),
+    )
+    if err:
+        raise RuntimeError(f"conv1d_prefill CUDA error {err}")
+    return y, conv_state
 
 
 def conv1d_decode(x, conv_state, weight):
     """x [B,C] bf16, conv_state [B,C,K] bf16 (update in place), weight [C,K] bf16 -> y [B,C] bf16."""
-    return reference.conv1d_decode(x, conv_state, weight)
+    B, C = x.shape
+    assert conv_state.shape[2] == 4 and x.is_contiguous() and conv_state.is_contiguous() and weight.is_contiguous()
+    y = torch.empty_like(x)
+    err = _lib.conv1d_decode_launch(
+        ptr(x), ptr(conv_state), ptr(weight), ptr(y),
+        ctypes.c_int(B), ctypes.c_int(C), stream(),
+    )
+    if err:
+        raise RuntimeError(f"conv1d_decode CUDA error {err}")
+    return y
 
 
 def gdn_prefill(qkv, a, b, A_log, dt_bias):
@@ -31,27 +58,34 @@ def gdn_prefill(qkv, a, b, A_log, dt_bias):
 
 def gdn_decode(qkv, a, b, A_log, dt_bias, state):
     """qkv [B,C] bf16, a/b [B,H] bf16, A_log/dt_bias [H] fp32, state [B,H,D,D] fp32 (update in place) -> o [B,H,D] bf16."""
-    return reference.gdn_decode(qkv, a, b, A_log, dt_bias, state)
+    B, C = qkv.shape
+    H = A_log.shape[0]
+    D = C // (3 * H)
+    assert D == 128 and qkv.is_contiguous() and a.is_contiguous() and b.is_contiguous() and state.is_contiguous()
+    out = torch.empty((B, H, D), device=qkv.device, dtype=qkv.dtype)
+    err = _lib.gdn_decode_launch(
+        ptr(qkv), ptr(a), ptr(b), ptr(A_log), ptr(dt_bias), ptr(state), ptr(out),
+        ctypes.c_int(B), ctypes.c_int(H), ctypes.c_int(D), stream(),
+    )
+    if err:
+        raise RuntimeError(f"gdn_decode CUDA error {err}")
+    return out
 
 
 def gated_rmsnorm(x, z, weight, eps):
     """x/z [N,D] bf16, weight [D] fp32, eps float -> y [N,D] bf16."""
-    return reference.gated_rmsnorm(x, z, weight, eps)
-
-
-# ---------------------------------------------------------------------------------------------------------------
-# Part 2 (optional): your own backbone for the end-to-end evaluation (contract: GDN_Kernel_Challenge.pdf, section 4).
-# Without a class named `Backbone`, the end-to-end part runs the organizers' pipeline with the five kernels above.
-# This version is exactly that, written out, so you can see the interface; replace it with your optimized model.
-from gdnbench.backbone import SlotBackbone                                     # noqa: E402
-from gdnbench.slots import Slots                                               # noqa: E402
+    assert x.shape[-1] == 128 and x.is_contiguous() and z.is_contiguous() and weight.is_contiguous()
+    y = torch.empty_like(x)
+    err = _lib.gated_rmsnorm_launch(
+        ptr(x), ptr(z), ptr(weight), ptr(y),
+        ctypes.c_int(x.shape[0]), ctypes.c_float(eps), stream(),
+    )
+    if err:
+        raise RuntimeError(f"gated_rmsnorm CUDA error {err}")
+    return y
 
 
 class Backbone(SlotBackbone):
     def __init__(self, weights, dims):
-        # weights: your private copy of the bf16 weights ({name: CUDA tensor}); re-layout or quantize them here if you like
         my_kernels = Slots(conv1d_prefill, conv1d_decode, gdn_prefill, gdn_decode, gated_rmsnorm)
         super().__init__(weights, dims, my_kernels)
-
-    # prefill(input_ids [B, T], max_len) -> logits [B, vocab]   and   decode(input_ids [B]) -> logits [B, vocab]
-    # are inherited from SlotBackbone; override them in your own backbone.
