@@ -1,0 +1,42 @@
+\documentclass[10pt]{article}
+\usepackage[margin=0.52in]{geometry}
+\usepackage{amsmath,amssymb,booktabs,enumitem,microtype}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\pagestyle{empty}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{3.5pt}
+\setlist[itemize]{leftmargin=1.3em, itemsep=1.5pt, topsep=2pt, parsep=0pt}
+\begin{document}
+
+{\large\textbf{Kernel 1: Causal 1D Depthwise Convolution Prefill (\texttt{conv1d\_prefill})}} \hfill \textbf{22.65$\times$ Geomean (T4 \texttt{sm\_75})}
+\vspace{2pt}\hrule\vspace{5pt}
+
+\textbf{1. Problem \& Memory Bottleneck.}
+Given activations $x \in \mathbb{R}^{B \times T \times C}$ (\texttt{bf16}, $C=6144$) and depthwise weights $w \in \mathbb{R}^{C \times 4}$ (\texttt{bf16}), causal Conv1D computes $y_{b,t,c} = \mathrm{SiLU}\!\left(\sum_{j=0}^{3} w_{c,j}\, x_{b,\,t-3+j,\,c}\right)$ (zero-padded for $t<3$) and returns the final $K=4$ history window \texttt{conv\_state} $\in \mathbb{R}^{B \times C \times 4}$. PyTorch's baseline permutes $[B,T,C]\!\to\![B,C,T]$, allocates padded tensors, launches separate \texttt{conv1d} and \texttt{silu} kernels, and slices \texttt{conv\_state}, incurring multiple global memory passes.
+
+\textbf{2. Final Kernel Design (\texttt{conv1d\_prefill\_kernel<TILE\_T=8>} + \texttt{conv1d\_prefill\_state\_kernel}).}
+\begin{itemize}
+\item \textbf{Channel-outermost coalescing:} The grid is $(\lceil C/256\rceil, \lceil T/8\rceil, B)$ with $256$ threads per block ($c$ along \texttt{threadIdx.x}). Because $x$ and $y$ are stored $[B,T,C]$ row-major, adjacent lanes access contiguous $C$ elements (full 128-byte cache-line coalescing across warps).
+\item \textbf{Read-once weight caching:} Each thread loads all 4 \texttt{bf16} weights for its channel $c$ via a single read-only 64-bit \texttt{\_\_ldg(uint2*)} load and unpacks them to FP32 registers $w_0,\dots,w_3$.
+\item \textbf{Register-shifted temporal sliding window:} Each thread steps through $t \in [t_0, \min(t_0+8, T))$, holding the 3 prior inputs $(x_{m3}, x_{m2}, x_{m1})$ in registers. Only one new \texttt{bf16} element $x_0$ is loaded from HBM per timestep; the window shifts in registers ($x_{m3}\leftarrow x_{m2}\leftarrow x_{m1}\leftarrow x_0$), cutting activation HBM reads by $4\times$.
+\item \textbf{Fused FP32 dot + IEEE SiLU:} Accumulation and $\mathrm{SiLU}(a) = a / (1 + e^{-a})$ run in FP32 and round once to \texttt{bf16} (\texttt{\_\_float2bfloat16\_rn}).
+\item \textbf{Dedicated state kernel:} \texttt{conv1d\_prefill\_state\_kernel} writes all 4 history slots of \texttt{conv\_state} via a single coalesced 64-bit \texttt{uint2} store per $(b,c)$, keeping the main prefill loop branch-free on state indexing.
+\end{itemize}
+
+\textbf{3. T4 Roofline \& Verified Results (\texttt{evaluate.py} non-\texttt{--quick}).}
+Total data moved on $1\times 4096\times 6144$ is $2 \times 4096 \times 6144 \times 2\text{ B} \approx 100.7\text{ MB}$ ($\sim 0.31\text{ ms}$ at $320\text{ GB/s}$); our kernel achieves $0.512\text{ ms}$ ($197\text{ GB/s}$ effective, $0.0$ relative $L_2$ error across all 10 cases).
+
+\vspace{2pt}
+\begin{center}\small
+\begin{tabular}{lrrrr}
+\toprule
+Shape ($B\times T$) & Baseline (ms) & Submission (ms) & Speedup & Rel.\ $L_2$ \\
+\midrule
+$1\times 4096$  & 11.8620 & 0.5120 & 23.17$\times$ & 0.0 \\
+$4\times 2048$  & 23.5682 & 1.0527 & 22.39$\times$ & 0.0 \\
+$1\times 16384$ & 47.1082 & 2.1028 & 22.40$\times$ & 0.0 \\
+\bottomrule
+\end{tabular}
+\end{center}
+\end{document}

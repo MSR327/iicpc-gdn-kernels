@@ -1,0 +1,41 @@
+\documentclass[10pt]{article}
+\usepackage[margin=0.52in]{geometry}
+\usepackage{amsmath,amssymb,booktabs,enumitem,microtype}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\pagestyle{empty}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{3.5pt}
+\setlist[itemize]{leftmargin=1.3em, itemsep=1.5pt, topsep=2pt, parsep=0pt}
+\begin{document}
+
+{\large\textbf{Kernel 2: Single-Step Causal Conv1D Decode (\texttt{conv1d\_decode})}} \hfill \textbf{6.52$\times$ Geomean (T4 \texttt{sm\_75})}
+\vspace{2pt}\hrule\vspace{5pt}
+
+\textbf{1. Problem \& Latency Bottleneck.}
+During autoregressive decoding, \texttt{conv1d\_decode} shifts the 4-tap history buffer \texttt{conv\_state} $\in \mathbb{R}^{B \times C \times 4}$ (\texttt{bf16}) left by 1 slot in-place, appends $x \in \mathbb{R}^{B \times C}$ (\texttt{bf16}), computes the weighted dot product against $w \in \mathbb{R}^{C \times 4}$ in FP32, and applies $\mathrm{SiLU}$ to produce $y \in \mathbb{R}^{B \times C}$. At small batch sizes ($B=1..32$), PyTorch baseline incurs multiple kernel launches (\texttt{roll}, \texttt{slice\_put}, cast, multiply-sum, \texttt{silu}).
+
+\textbf{2. Final Kernel Design (\texttt{conv1d\_decode\_kernel}).}
+\begin{itemize}
+\item \textbf{Single-launch, 1-thread-per-$(b,c)$ mapping:} Grid $(\lceil C/256\rceil, B)$ with $256$ threads/block assigns one channel-batch pair $(b, c)$ per thread ($C=6144 \Rightarrow 24 \times B$ blocks), completely eliminating inter-kernel launch gaps.
+\item \textbf{64-bit vectorized state \& weight I/O:} Each thread loads all 4 \texttt{bf16} state elements as one 64-bit \texttt{uint2} and all 4 \texttt{bf16} weights via one read-only 64-bit \texttt{\_\_ldg(uint2*)} load.
+\item \textbf{Exact \texttt{bf16} register shift \& in-place write-back:} The 4-element state tuple $(s_0,s_1,s_2,s_3)$ is shifted in registers to $(s_1,s_2,s_3,x_{\text{val}})$ and written back via a single 64-bit \texttt{uint2} store, guaranteeing exact bit-for-bit state equivalence ($0.0$ relative $L_2$).
+\item \textbf{FP32 dot + IEEE SiLU:} Multiplying the shifted window by $w$ in FP32 and applying $a/(1+\exp(-a))$ before rounding once to \texttt{bf16} avoids intermediate \texttt{bf16} rounding error.
+\end{itemize}
+
+\textbf{3. Verified Results (\texttt{evaluate.py} non-\texttt{--quick}, T4 \texttt{sm\_75}).}
+At $B=1$, latency reaches the CUDA launch-floor ($4.8\,\mu\text{s}$); at $B=256$ ($31.5\text{ MB}$ total state+I/O traffic), $0.1332\text{ ms}$ corresponds to $236\text{ GB/s}$ ($\sim 74\%$ of T4's theoretical DRAM bandwidth). All 11 correctness cases pass with $0.0$ relative $L_2$ error.
+
+\vspace{4pt}
+\begin{center}\small
+\begin{tabular}{rrrrr}
+\toprule
+Batch $B$ & Baseline (ms) & Submission (ms) & Speedup & Rel.\ $L_2$ \\
+\midrule
+1   & 0.0266 & 0.0048 & 5.55$\times$ & 0.0 \\
+32  & 0.1234 & 0.0205 & 6.02$\times$ & 0.0 \\
+256 & 1.1060 & 0.1332 & 8.31$\times$ & 0.0 \\
+\bottomrule
+\end{tabular}
+\end{center}
+\end{document}

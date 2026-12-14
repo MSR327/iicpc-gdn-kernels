@@ -1,0 +1,42 @@
+\documentclass[10pt]{article}
+\usepackage[margin=0.52in]{geometry}
+\usepackage{amsmath,amssymb,booktabs,enumitem,microtype}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\pagestyle{empty}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{3.5pt}
+\setlist[itemize]{leftmargin=1.3em, itemsep=1.5pt, topsep=2pt, parsep=0pt}
+\begin{document}
+
+{\large\textbf{Kernel 3: Fused Gated RMSNorm (\texttt{gated\_rmsnorm})}} \hfill \textbf{8.83$\times$ Geomean (T4 \texttt{sm\_75})}
+\vspace{2pt}\hrule\vspace{5pt}
+
+\textbf{1. Problem \& Memory Bottleneck.}
+GDN output heads undergo a fused RMSNorm + SiLU-gated scaling over $D=128$: $y_i = w_i \cdot \frac{x_i}{\sqrt{\frac{1}{D}\sum_{j} x_j^2 + \varepsilon}} \cdot \mathrm{SiLU}(z_i)$, where $x,z \in \mathbb{R}^{N \times 128}$ (\texttt{bf16}) and $w \in \mathbb{R}^{128}$ (\texttt{fp32}). PyTorch baseline executes 7 separate elementwise/reduction kernels in FP32, reading/writing $x$, $z$, squared buffers, norm reciprocals, and SiLU outputs repeatedly.
+
+\textbf{2. Final Kernel Design (\texttt{gated\_rmsnorm\_kernel}).}
+\begin{itemize}
+\item \textbf{Warp-aligned 4-element-per-lane layout ($D=128$):} Each warp of 32 threads handles one full row ($4$ elements per lane). Every lane loads 4 \texttt{bf16} values of $x$ and $z$ via 64-bit \texttt{uint2} loads and its 4 \texttt{fp32} weights via one 128-bit \texttt{\_\_ldg(float4*)} load.
+\item \textbf{Register-only warp reduction:} After converting $x,z$ to FP32 registers, partial sum-of-squares across the 4 elements is reduced across all 32 lanes in 5 \texttt{\_\_shfl\_xor\_sync} steps with zero shared memory and zero \texttt{\_\_syncthreads()}.
+\item \textbf{Adaptive occupancy scheduling:} For small row counts ($N \le 4096$), 1 warp per block (32 threads) maximizes grid parallelism across T4's 40 SMs; for $N > 4096$, 4 warps per block (128 threads) improves instruction scheduling and amortizes launch overhead.
+\item \textbf{Fused FP32 epilogue:} Computes $r = \mathrm{rsqrtf}(\mathrm{mean}(x^2)+\varepsilon)$ and $\mathrm{SiLU}(z) = z / (1+\exp(-z))$ in FP32 registers, writing \texttt{bf16} $y$ once via a 64-bit \texttt{uint2} store.
+\end{itemize}
+
+\textbf{3. Verified Results (\texttt{evaluate.py} non-\texttt{--quick}, T4 \texttt{sm\_75}).}
+At $N=262144$ ($201.3\text{ MB}$ total $x,z$ read + $y$ write), $0.7825\text{ ms}$ achieves $257\text{ GB/s}$ ($\sim 80\%$ of T4 DRAM peak). All 16 correctness cases pass ($\text{rel\_}L_2 \le 9.6\times 10^{-6}$).
+
+\vspace{2pt}
+\begin{center}\small
+\begin{tabular}{rrrrr}
+\toprule
+Rows $N$ & Baseline (ms) & Submission (ms) & Speedup & Rel.\ $L_2$ \\
+\midrule
+16     & 0.0310 & 0.0044 &  6.98$\times$ & $0.0$ \\
+4096   & 0.1085 & 0.0176 &  6.16$\times$ & $0.0$ \\
+65536  & 2.3873 & 0.2022 & 11.81$\times$ & $9.6\times 10^{-6}$ \\
+262144 & 9.3840 & 0.7825 & 11.99$\times$ & $9.0\times 10^{-6}$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+\end{document}
