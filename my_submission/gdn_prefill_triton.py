@@ -1,9 +1,9 @@
-"""Chunkwise-parallel Gated DeltaNet prefill:
+"""Chunkwise-parallel Gated DeltaNet prefill (autotuned for T4 sm_75):
 1. CUDA prepare_gdn_prefill -> q, k, v (fp16), g, beta (fp32)
 2. Triton _chunk_decay_prep_kernel -> gc_last, qd, kd, vb, kbe, kb, decay_mat
 3. cuBLAS fp16 bmm -> A = (kb @ k^T) * decay, attn = (q @ k^T) * decay
-4. Batched solve_triangular on [vb, kbe] -> u, w in one cuBLAS call
-5. Triton _chunk_state_fwd_kernel (V_BLOCK=64, num_warps=8) -> o, state
+4. Batched solve_triangular on [vb, kbe] -> uw in one cuBLAS call (strided, zero-copy)
+5. Autotuned Triton _chunk_state_fwd_kernel (V_BLOCK=16/32, num_warps=2/4/8) -> o, state
 """
 import torch
 import triton
@@ -56,9 +56,18 @@ def _chunk_decay_prep_kernel(
     tl.store(decay_ptr + mat_base, decay)
 
 
+@triton.autotune(
+    configs=[
+        triton.Config({"V_BLOCK": 16}, num_warps=2),
+        triton.Config({"V_BLOCK": 16}, num_warps=4),
+        triton.Config({"V_BLOCK": 32}, num_warps=4),
+        triton.Config({"V_BLOCK": 32}, num_warps=8),
+    ],
+    key=["n_chunks"],
+)
 @triton.jit
 def _chunk_state_fwd_kernel(
-    u_ptr, w_ptr, qd_ptr, kd_ptr, attn_ptr, gc_last_ptr,
+    uw_ptr, qd_ptr, kd_ptr, attn_ptr, gc_last_ptr,
     o_ptr, state_ptr,
     T, T_pad, n_chunks, H,
     D: tl.constexpr, V_BLOCK: tl.constexpr, C: tl.constexpr,
@@ -79,10 +88,12 @@ def _chunk_state_fwd_kernel(
     for c_idx in range(n_chunks):
         t_offs = c_idx * C + c_offs
         row_base = bh * T_pad + t_offs[:, None]
+        uw_row = row_base * (2 * D)
 
-        u_i = tl.load(u_ptr + row_base * D + v_offs[None, :]).to(tl.float32)
-        w0 = tl.load(w_ptr + row_base * D + k0_offs[None, :])
-        w1 = tl.load(w_ptr + row_base * D + k1_offs[None, :])
+        # uw has shape [BH*T_pad, 2*D]: u is [:, :D], w is [:, D:]
+        u_i = tl.load(uw_ptr + uw_row + v_offs[None, :]).to(tl.float32)
+        w0 = tl.load(uw_ptr + uw_row + D + k0_offs[None, :])
+        w1 = tl.load(uw_ptr + uw_row + D + k1_offs[None, :])
         vn = u_i - tl.dot(w0, S0.to(tl.float16)) - tl.dot(w1, S1.to(tl.float16))
         vn_h = vn.to(tl.float16)
 
@@ -137,23 +148,19 @@ def gdn_prefill_triton(qkv, a, b, A_log, dt_bias, prepare_fn):
         T_pad, n_chunks, D=D, C=CHUNK, K_BLK=64, num_warps=4,
     )
 
-    # cuBLAS FP16 tensor cores for intra-chunk QK^T and KB*K^T
     k_t = k_h.view(N, CHUNK, D).transpose(-1, -2)
     A = torch.bmm(kb.view(N, CHUNK, D), k_t).float() * decay
     attn = (torch.bmm(q_h.view(N, CHUNK, D), k_t).float() * decay).to(torch.float16)
 
-    # Single batched solve_triangular for both u and w
     rhs = torch.cat([vb.view(N, CHUNK, D), kbe.view(N, CHUNK, D)], dim=-1).float()
-    uw = torch.linalg.solve_triangular(A, rhs, upper=False, unitriangular=True).to(torch.float16)
-    u = uw[..., :D].contiguous().view(B, H, T_pad, D)
-    w = uw[..., D:].contiguous().view(B, H, T_pad, D)
+    uw = torch.linalg.solve_triangular(A, rhs, upper=False, unitriangular=True).to(torch.float16).contiguous()
 
     o_out = torch.empty((B, T, H, D), device=qkv.device, dtype=qkv.dtype)
     state_out = torch.empty((B, H, D, D), device=qkv.device, dtype=torch.float32)
-    V_BLOCK = 64
-    _chunk_state_fwd_kernel[(D // V_BLOCK, BH)](
-        u, w, qd, kd, attn, gc_last,
+    grid = lambda meta: (D // meta["V_BLOCK"], BH)
+    _chunk_state_fwd_kernel[grid](
+        uw, qd, kd, attn, gc_last,
         o_out, state_out,
-        T, T_pad, n_chunks, H, D=D, V_BLOCK=V_BLOCK, C=CHUNK, num_warps=8,
+        T, T_pad, n_chunks, H, D=D, C=CHUNK,
     )
     return o_out, state_out
