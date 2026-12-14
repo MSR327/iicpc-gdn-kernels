@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.build/
+*.so
+*.o
+.DS_Store
+.ipynb_checkpoints/
+results/*.json
+!results/.gitkeep
+hf_cache/
