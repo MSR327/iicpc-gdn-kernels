@@ -9,7 +9,7 @@
 \setlist[itemize]{leftmargin=1.3em, itemsep=1.5pt, topsep=2pt, parsep=0pt}
 \begin{document}
 
-{\large\textbf{Kernel 1: Causal 1D Depthwise Convolution Prefill (\texttt{conv1d\_prefill})}} \hfill \textbf{22.91$\times$ Geomean (T4 \texttt{sm\_75})}
+{\large\textbf{Kernel 1: Causal 1D Depthwise Convolution Prefill (\texttt{conv1d\_prefill})}} \hfill \textbf{22.26$\times$ Geomean (T4 \texttt{sm\_75})}
 \vspace{2pt}\hrule\vspace{5pt}
 
 \textbf{1. Problem \& Memory Bottleneck.}
@@ -25,7 +25,7 @@ Given activations $x \in \mathbb{R}^{B \times T \times C}$ (\texttt{bf16}, $C=61
 \end{itemize}
 
 \textbf{3. T4 Roofline \& Verified Results (\texttt{evaluate.py} non-\texttt{--quick}).}
-Total data moved on $1\times 4096\times 6144$ is $2 \times 4096 \times 6144 \times 2\text{ B} \approx 100.7\text{ MB}$ ($\sim 0.31\text{ ms}$ at $320\text{ GB/s}$); our kernel achieves $0.5079\text{ ms}$ ($198\text{ GB/s}$ effective, $0.0$ relative $L_2$ error across all 10 cases).
+Total data moved on $1\times 4096\times 6144$ is $2 \times 4096 \times 6144 \times 2\text{ B} \approx 100.7\text{ MB}$ ($\sim 0.31\text{ ms}$ at $320\text{ GB/s}$); our kernel achieves $0.5132\text{ ms}$ ($196\text{ GB/s}$ effective, $0.0$ relative $L_2$ error across all 10 cases).
 
 \vspace{2pt}
 \begin{center}\small
@@ -33,9 +33,9 @@ Total data moved on $1\times 4096\times 6144$ is $2 \times 4096 \times 6144 \tim
 \toprule
 Shape ($B\times T$) & Baseline (ms) & Submission (ms) & Speedup & Rel.\ $L_2$ \\
 \midrule
-$1\times 4096$  & 11.8804 & 0.5079 & 23.39$\times$ & 0.0 \\
-$4\times 2048$  & 23.6003 & 1.0397 & 22.70$\times$ & 0.0 \\
-$1\times 16384$ & 47.1716 & 2.0822 & 22.65$\times$ & 0.0 \\
+$1\times 4096$  & 11.8627 & 0.5132 & 23.12$\times$ & 0.0 \\
+$4\times 2048$  & 23.5412 & 1.0740 & 21.92$\times$ & 0.0 \\
+$1\times 16384$ & 47.0324 & 2.1622 & 21.75$\times$ & 0.0 \\
 \bottomrule
 \end{tabular}
 \end{center}

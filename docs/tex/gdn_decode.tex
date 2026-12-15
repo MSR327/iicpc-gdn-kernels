@@ -9,13 +9,13 @@
 \setlist[itemize]{leftmargin=1.3em, itemsep=1.5pt, topsep=2pt, parsep=0pt}
 \begin{document}
 
-{\large\textbf{Kernel 4: Recurrent Gated DeltaNet Decode (\texttt{gdn\_decode})}} \hfill \textbf{5.18$\times$ Geomean (T4 \texttt{sm\_75})}
+{\large\textbf{Kernel 4: Recurrent Gated DeltaNet Decode (\texttt{gdn\_decode})}} \hfill \textbf{5.16$\times$ Geomean (T4 \texttt{sm\_75})}
 \vspace{2pt}\hrule\vspace{5pt}
 
 \textbf{1. Recurrence \& Memory Roofline.}
 For $H=16$ heads and $D=128$, \texttt{gdn\_decode} L2-normalizes $q, k$, computes decay $\alpha=\exp(-\exp(A_{\log})\,\mathrm{softplus}(a+\Delta b))$ and $\beta=\sigma(b)$, updates $S \in \mathbb{R}^{B\times H\times 128\times 128}$ (\texttt{fp32}) via $S \leftarrow \alpha S + k\otimes \beta(v - k^\top(\alpha S))$, and outputs $o = q^\top S$. Every step reads and writes $536.9\text{ MB}$ of \texttt{fp32} state at $B=256$, making the kernel strictly HBM-bandwidth-bound ($\sim 1.7\text{ ms}$ theoretical T4 floor at $320\text{ GB/s}$).
 
-\textbf{2. Final Kernel Design (\texttt{gdn\_decode\_kernel}).}
+\textbf{2. Final Kernel Design (\texttt{gdn\_decode\_kernel\_impl<FROM\_QZBA>}).}
 \begin{itemize}
 \item \textbf{Split-$K$ + V-tiling for $B=1$ occupancy:} Grid is $(4, H, B)$ ($4$ column tiles of $32$ columns each $\times 16$ heads $= 64$ blocks even at $B=1$, saturating T4's 40 SMs). Each block uses 2 warps (64 threads), split across $K$: warp 0 owns $k \in [0,64)$ and warp 1 owns $k \in [64,128)$.
 \item \textbf{Full-warp coalescing \& register-resident $S$:} Within a warp, lane $l \in [0,31]$ owns column $v_{\text{tile}}\cdot 32 + l$ and holds all 64 \texttt{fp32} entries $S[k,v]$ in registers (\texttt{s\_reg[64]}). All 32 lanes read and write contiguous 128-byte cache lines per $k$-row, reading and writing global state \textbf{exactly once}.
@@ -23,7 +23,7 @@ For $H=16$ heads and $D=128$, \texttt{gdn\_decode} L2-normalizes $q, k$, compute
 \end{itemize}
 
 \textbf{3. Verified Results (\texttt{evaluate.py} non-\texttt{--quick}, T4 \texttt{sm\_75}).}
-At $B=256$, $2.5501\text{ ms}$ sustains $211\text{ GB/s}$ on state alone ($421\text{ GB/s}$ effective with state R+W). All 11 correctness cases pass ($\text{rel\_}L_2 \le 1.27\times 10^{-5}$ for $o$, $\le 5.21\times 10^{-8}$ for state).
+At $B=256$, $2.5429\text{ ms}$ sustains $211\text{ GB/s}$ on state alone ($422\text{ GB/s}$ effective with state R+W). All 11 correctness cases pass ($\text{rel\_}L_2 \le 1.27\times 10^{-5}$ for $o$, $\le 5.21\times 10^{-8}$ for state).
 
 \vspace{2pt}
 \begin{center}\small
@@ -31,9 +31,9 @@ At $B=256$, $2.5501\text{ ms}$ sustains $211\text{ GB/s}$ on state alone ($421\t
 \toprule
 Batch $B$ & Baseline (ms) & Submission (ms) & Speedup & Rel.\ $L_2$ \\
 \midrule
-1   &  0.0884 & 0.0130 & 6.79$\times$ & $1.0\times 10^{-5}$ \\
-32  &  1.4906 & 0.3243 & 4.60$\times$ & $1.1\times 10^{-5}$ \\
-256 & 11.3745 & 2.5501 & 4.46$\times$ & $1.3\times 10^{-5}$ \\
+1   &  0.0881 & 0.0131 & 6.71$\times$ & $0.0$ \\
+32  &  1.4906 & 0.3244 & 4.59$\times$ & $9.5\times 10^{-6}$ \\
+256 & 11.3456 & 2.5429 & 4.46$\times$ & $1.27\times 10^{-5}$ \\
 \bottomrule
 \end{tabular}
 \end{center}

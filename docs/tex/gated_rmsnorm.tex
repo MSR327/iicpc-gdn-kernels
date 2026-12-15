@@ -9,7 +9,7 @@
 \setlist[itemize]{leftmargin=1.3em, itemsep=1.5pt, topsep=2pt, parsep=0pt}
 \begin{document}
 
-{\large\textbf{Kernel 3: Fused Gated RMSNorm (\texttt{gated\_rmsnorm})}} \hfill \textbf{8.76$\times$ Geomean (T4 \texttt{sm\_75})}
+{\large\textbf{Kernel 3: Fused Gated RMSNorm (\texttt{gated\_rmsnorm})}} \hfill \textbf{8.80$\times$ Geomean (T4 \texttt{sm\_75})}
 \vspace{2pt}\hrule\vspace{5pt}
 
 \textbf{1. Problem \& Memory Bottleneck.}
@@ -24,7 +24,7 @@ GDN output heads undergo a fused RMSNorm + SiLU-gated scaling over $D=128$: $y_i
 \end{itemize}
 
 \textbf{3. Verified Results (\texttt{evaluate.py} non-\texttt{--quick}, T4 \texttt{sm\_75}).}
-At $N=262144$ ($201.3\text{ MB}$ total $x,z$ read + $y$ write), $0.7844\text{ ms}$ achieves $257\text{ GB/s}$ ($\sim 80\%$ of T4 DRAM peak). All 16 correctness cases pass ($\text{rel\_}L_2 \le 9.62\times 10^{-6}$).
+At $N=262144$ ($201.3\text{ MB}$ total $x,z$ read + $y$ write), $0.7823\text{ ms}$ achieves $257\text{ GB/s}$ ($\sim 80\%$ of T4 DRAM peak). All 16 correctness cases pass ($\text{rel\_}L_2 \le 9.62\times 10^{-6}$).
 
 \vspace{2pt}
 \begin{center}\small
@@ -32,10 +32,10 @@ At $N=262144$ ($201.3\text{ MB}$ total $x,z$ read + $y$ write), $0.7844\text{ ms
 \toprule
 Rows $N$ & Baseline (ms) & Submission (ms) & Speedup & Rel.\ $L_2$ \\
 \midrule
-16     & 0.0317 & 0.0047 &  6.79$\times$ & $0.0$ \\
-4096   & 0.1090 & 0.0178 &  6.14$\times$ & $0.0$ \\
-65536  & 2.3898 & 0.2026 & 11.80$\times$ & $9.62\times 10^{-6}$ \\
-262144 & 9.3962 & 0.7844 & 11.98$\times$ & $9.0\times 10^{-6}$ \\
+16     & 0.0323 & 0.0046 &  6.95$\times$ & $0.0$ \\
+4096   & 0.1096 & 0.0180 &  6.10$\times$ & $0.0$ \\
+65536  & 2.3880 & 0.2023 & 11.80$\times$ & $9.62\times 10^{-6}$ \\
+262144 & 9.3757 & 0.7823 & 11.98$\times$ & $9.0\times 10^{-6}$ \\
 \bottomrule
 \end{tabular}
 \end{center}
