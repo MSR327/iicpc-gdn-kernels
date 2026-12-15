@@ -163,11 +163,11 @@ class FastBackbone:
         C = d.conv_dim
         Z_dim = d.lin_heads * d.lin_dv
         H = d.lin_heads
-        qkv, z, b, a = self.ops.split_qzba_prefill(qzba, B, T, C, Z_dim, H)
-        qkv, conv_s = self.slots.conv1d_prefill(qkv, L["conv_w"])
-        o, ssm_s = self.slots.gdn_prefill(qkv, a, b, L["A_log"], L["dt_bias"])
-        y = self.slots.gated_rmsnorm(o.reshape(-1, d.lin_dv), z, L["norm_w"], d.eps)
-        out = F.linear(y.view(B, T, -1).half(), L["out"])
+        qkv, conv_s = self.ops.conv1d_prefill_qzba_fp16(qzba, L["conv_w"], B, T, C, Z_dim, H)
+        y, ssm_s = self.ops.gdn_prefill_qzba_fp16(
+            qkv, qzba, L["A_log"], L["dt_bias"], L["norm_w"], B, T, C, Z_dim, H, d.eps
+        )
+        out = F.linear(y, L["out"])
         return out, conv_s, ssm_s
 
     def _attn_prefill(self, i, L, x, cos, sin, T, b0=0, b1=None):
@@ -301,6 +301,8 @@ class FastBackbone:
         d = self.dims
         B = input_ids.shape[0]
         use_w8 = B <= 4
+        # At 4 < B <= 32, W8A16 WMMA beats cuBLAS fp16 on wide N >= 7000 (qzba, gate_up, lm_head)
+        use_w8_wide = B <= 32
         h = F.embedding(input_ids[:, None], self.embed_h)
         x = self.ops.rmsnorm_zc_fp16(h, self.layers[0]["in_norm"], d.eps)
         C = d.conv_dim
@@ -316,7 +318,7 @@ class FastBackbone:
             if L["type"] == "linear_attention":
                 qzba = (
                     self.ops.w8a16_linear_g128(x[:, 0], L["qzba_wq"], L["qzba_ws"])
-                    if use_w8
+                    if use_w8_wide
                     else F.linear(x[:, 0], L["qzba"])
                 )
                 self.ops.gdn_decode_step_fp16(
@@ -349,7 +351,7 @@ class FastBackbone:
             x = self.ops.add_rmsnorm_zc_fp16(h, dx, L["post_norm"], d.eps)
             gu = (
                 self.ops.w8a16_linear_g128(x[:, 0], L["gate_up_wq"], L["gate_up_ws"]).view(B, 1, -1)
-                if use_w8
+                if use_w8_wide
                 else F.linear(x, L["gate_up"])
             )
             act = self.ops.swiglu_fp16(gu, L["inter"])
@@ -363,7 +365,7 @@ class FastBackbone:
 
         return (
             self.ops.w8a16_linear_g128(x[:, 0], self.embed_wq, self.embed_ws)
-            if use_w8
+            if use_w8_wide
             else F.linear(x[:, 0], self.embed_h)
         )
 

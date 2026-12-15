@@ -6,7 +6,7 @@ import torch
 
 from gdnbench.cuda import load_cuda, ptr, stream
 from gdnbench.slots import Slots
-from gdn_prefill import gdn_prefill_cuda
+from gdn_prefill import gdn_prefill_cuda, gdn_prefill_qzba_fp16_cuda
 from backbone_opt import FastBackbone
 
 _CU_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels.cu")
@@ -29,6 +29,19 @@ _lib.split_qzba_prefill_launch.restype = ctypes.c_int
 _lib.gdn_decode_step_fp16_launch.restype = ctypes.c_int
 _lib.gqa_flash_decode_launch.restype = ctypes.c_int
 _lib.w8a16_linear_g128_launch.restype = ctypes.c_int
+_lib.fused_prep_decay_64_qzba_launch.restype = ctypes.c_int
+_lib.conv1d_prefill_qzba_fp16_launch.restype = ctypes.c_int
+_lib.cast_transpose_gated_rmsnorm_fp16_launch.restype = ctypes.c_int
+
+_SPLITK_BUFS = {}
+
+
+def _get_splitk_buf(device, need_elems):
+    buf = _SPLITK_BUFS.get(device)
+    if buf is None or buf.numel() < need_elems:
+        buf = torch.empty(max(need_elems, 4 * 64 * 2048), device=device, dtype=torch.float32)
+        _SPLITK_BUFS[device] = buf
+    return buf
 
 
 def conv1d_prefill(x, weight):
@@ -95,6 +108,31 @@ def _causal_decay_fp16(qk_raw, gc_all, attn, N):
     )
     if err:
         raise RuntimeError(f"causal_decay_fp16 CUDA error {err}")
+
+
+def _fused_prep_decay_64_qzba(
+    qkv, qzba, qzba_stride, b_off, a_off, A_log, dt_bias,
+    q_h, k_h, qd, kd, kb, rhs, gc_all, gc_last, B, T, T_pad, n_chunks, H, D,
+):
+    err = _lib.fused_prep_decay_64_qzba_launch(
+        ptr(qkv), ptr(qzba), ctypes.c_int(qzba_stride), ctypes.c_int(b_off), ctypes.c_int(a_off),
+        ptr(A_log), ptr(dt_bias),
+        ptr(q_h), ptr(k_h), ptr(qd), ptr(kd), ptr(kb), ptr(rhs), ptr(gc_all), ptr(gc_last),
+        ctypes.c_int(B), ctypes.c_int(T), ctypes.c_int(T_pad),
+        ctypes.c_int(n_chunks), ctypes.c_int(H), ctypes.c_int(D), stream(),
+    )
+    if err:
+        raise RuntimeError(f"fused_prep_decay_64_qzba CUDA error {err}")
+
+
+def _cast_transpose_gated_rmsnorm_fp16(o_h, qzba, norm_w, y_out, B, T, T_pad, H, qzba_stride, z_off, eps):
+    err = _lib.cast_transpose_gated_rmsnorm_fp16_launch(
+        ptr(o_h), ptr(qzba), ptr(norm_w), ptr(y_out),
+        ctypes.c_int(B), ctypes.c_int(T), ctypes.c_int(T_pad), ctypes.c_int(H),
+        ctypes.c_int(qzba_stride), ctypes.c_int(z_off), ctypes.c_float(eps), stream(),
+    )
+    if err:
+        raise RuntimeError(f"cast_transpose_gated_rmsnorm_fp16 CUDA error {err}")
 
 
 def _cast_transpose_o(o_h, o_out, B, T, T_pad, H, D):
@@ -193,6 +231,27 @@ class _FastOps:
         return y
 
     @staticmethod
+    def conv1d_prefill_qzba_fp16(qzba, weight, B, T, C, Z_dim, H):
+        qzba_stride = C + Z_dim + 2 * H
+        qkv = torch.empty((B, T, C), device=qzba.device, dtype=torch.bfloat16)
+        conv_state = torch.empty((B, C, 4), device=qzba.device, dtype=torch.bfloat16)
+        err = _lib.conv1d_prefill_qzba_fp16_launch(
+            ptr(qzba), ptr(weight), ptr(qkv), ptr(conv_state),
+            ctypes.c_int(B), ctypes.c_int(T), ctypes.c_int(C), ctypes.c_int(qzba_stride), stream(),
+        )
+        if err:
+            raise RuntimeError(f"conv1d_prefill_qzba_fp16 CUDA error {err}")
+        return qkv, conv_state
+
+    @staticmethod
+    def gdn_prefill_qzba_fp16(qkv, qzba, A_log, dt_bias, norm_w, B, T, C, Z_dim, H, eps):
+        return gdn_prefill_qzba_fp16_cuda(
+            qkv, qzba, A_log, dt_bias, norm_w, C, Z_dim, H, eps,
+            _fused_prep_decay_64_qzba, _tri_inv_64, _chunk_fwd_h_wmma,
+            _causal_decay_fp16, _cast_transpose_gated_rmsnorm_fp16,
+        )
+
+    @staticmethod
     def split_qzba_prefill(qzba, B, T, C, Z_dim, H):
         N_tok = B * T
         qkv = torch.empty((B, T, C), device=qzba.device, dtype=torch.bfloat16)
@@ -240,13 +299,18 @@ class _FastOps:
     @staticmethod
     def w8a16_linear_g128(x, W_q, scales):
         x_c = x.contiguous()
-        out_shape = (*x_c.shape[:-1], W_q.shape[0])
+        N = W_q.shape[0]
+        out_shape = (*x_c.shape[:-1], N)
         K = x_c.shape[-1]
         B = x_c.numel() // K
         out = torch.empty(out_shape, device=x_c.device, dtype=torch.float16)
+        if 4 < B <= 64 and N <= 2048 and K >= 1024:
+            splitk_ptr = ptr(_get_splitk_buf(x_c.device, 4 * B * N))
+        else:
+            splitk_ptr = ctypes.c_void_p(0)
         err = _lib.w8a16_linear_g128_launch(
-            ptr(x_c), ptr(W_q), ptr(scales), ptr(out),
-            ctypes.c_int(B), ctypes.c_int(W_q.shape[0]), ctypes.c_int(K), stream(),
+            ptr(x_c), ptr(W_q), ptr(scales), ptr(out), splitk_ptr,
+            ctypes.c_int(B), ctypes.c_int(N), ctypes.c_int(K), stream(),
         )
         if err:
             raise RuntimeError(f"w8a16_linear_g128 CUDA error {err}")

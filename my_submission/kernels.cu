@@ -418,7 +418,7 @@ extern "C" int rmsnorm_zc_launch(
 // -----------------------------------------------------------------------------
 // 7. tri_inv_64: batched 64x64 unit-lower-triangular inversion with on-the-fly decay
 //    A_raw [N, 64, 64] fp16, gc [N, 64] fp32 -> A_inv = (I + tril(A_raw * decay, -1))^{-1} fp16
-//    Block 16->32->64 SMEM inversion: 1 block per chunk, 128 threads, zero global temp memory.
+//    Phase 1: fp32 16x16 diag blocks; Phase 2 & 3: WMMA Tensor-Core merges (22.8 KB SMEM).
 // -----------------------------------------------------------------------------
 __global__ void tri_inv_64_kernel(
     const __half* __restrict__ A_raw,
@@ -426,14 +426,17 @@ __global__ void tri_inv_64_kernel(
     __half* __restrict__ A_inv,
     int N
 ) {
+    using namespace nvcuda;
     const int n = blockIdx.x;
     if (n >= N) return;
     const int tid = threadIdx.x;   // 0..127 (4 warps)
+    const int w = tid >> 5;        // 0..3
+    const int lane = tid & 31;
 
     __shared__ float s_gc[64];
-    __shared__ __half sL[64][68];
-    __shared__ float sM[64][65];
-    __shared__ float sT[2][16][17];
+    __shared__ __half sL[64][72];
+    __shared__ __half sM[64][72];
+    __shared__ float sF[32][32];
 
     if (tid < 64) {
         s_gc[tid] = gc[(size_t)n * 64 + tid];
@@ -446,101 +449,146 @@ __global__ void tri_inv_64_kernel(
         const int c = idx & 63;
         float lv = 0.0f;
         if (r > c) {
-            const float raw_val = __half2float(A_raw[block_base + idx]);
-            lv = raw_val * __expf(s_gc[r] - s_gc[c]);
+            lv = __half2float(A_raw[block_base + idx]) * __expf(s_gc[r] - s_gc[c]);
         }
         sL[r][c] = __float2half_rn(lv);
-        sM[r][c] = (r == c) ? 1.0f : 0.0f;
+        sM[r][c] = __float2half_rn(0.0f);
     }
-    __syncthreads();
 
-    // Phase 1: Invert 4 diagonal 16x16 blocks in parallel (1 warp per 16x16 block)
-    const int w = tid >> 5;
-    const int lane = tid & 31;
+    // Phase 1: Invert 4 diagonal 16x16 blocks in fp32 inside sF[32][32]
+    const int bx = (w >> 1) * 16;
+    const int by = (w & 1) * 16;
     const int off = w * 16;
     if (lane < 16) {
-        const int c = off + lane;
+        for (int r = 0; r < 16; ++r) {
+            sF[bx + r][by + lane] = (r == lane) ? 1.0f : 0.0f;
+        }
         for (int r = 1; r < 16; ++r) {
-            const int rr = off + r;
             if (lane < r) {
                 float acc = 0.0f;
                 for (int j = lane; j < r; ++j) {
-                    acc -= __half2float(sL[rr][off + j]) * sM[off + j][c];
+                    acc -= __half2float(sL[off + r][off + j]) * sF[bx + j][by + lane];
                 }
-                sM[rr][c] = acc;
+                sF[bx + r][by + lane] = acc;
             }
         }
     }
     __syncthreads();
 
-    // Phase 2: Compute 16x16 off-diagonal blocks M_{1,0} (grp=0) and M_{3,2} (grp=1)
+    if (lane < 16) {
+        for (int r = 0; r < 16; ++r) {
+            sM[off + r][off + lane] = __float2half_rn(sF[bx + r][by + lane]);
+        }
+    }
+    __syncthreads();
+
+    // Phase 2: WMMA 16x16 off-diagonal blocks M_{1,0} (w=0) and M_{3,2} (w=1)
+    if (w < 2) {
+        const int r0 = (w * 2 + 1) * 16;
+        const int c0 = (w * 2) * 16;
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a_f;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> b_f;
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+        wmma::fill_fragment(acc, 0.0f);
+        wmma::load_matrix_sync(a_f, &sL[r0][c0], 72);
+        wmma::load_matrix_sync(b_f, &sM[c0][c0], 72);
+        wmma::mma_sync(acc, a_f, b_f, acc);
+        wmma::store_matrix_sync(&sF[w * 16][0], acc, 32, wmma::mem_row_major);
+    }
+    __syncthreads();
     {
-        const int grp = tid >> 6;
-        const int loc = tid & 63;
-        const int r0 = (grp * 2 + 1) * 16;
-        const int c0 = (grp * 2) * 16;
+        const int r = tid >> 2;          // 0..31
+        const int c4 = (tid & 3) * 4;    // 0,4,8,12
         #pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            const int el = loc + e * 64;
-            const int r = el >> 4;
-            const int c = el & 15;
-            float acc = 0.0f;
-            for (int j = c; j < 16; ++j) {
-                acc += __half2float(sL[r0 + r][c0 + j]) * sM[c0 + j][c0 + c];
-            }
-            sT[grp][r][c] = acc;
-        }
-        __syncthreads();
-
-        #pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            const int el = loc + e * 64;
-            const int r = el >> 4;
-            const int c = el & 15;
-            float acc = 0.0f;
-            for (int j = 0; j <= r; ++j) {
-                acc += sM[r0 + r][r0 + j] * sT[grp][j][c];
-            }
-            sM[r0 + r][c0 + c] = -acc;
+        for (int j = 0; j < 4; ++j) {
+            sM[r][32 + c4 + j] = __float2half_rn(sF[r][c4 + j]);
         }
     }
     __syncthreads();
 
-    // Phase 3: Compute 32x32 lower-left quadrant M_lo = -M_bot @ (L_lo @ M_top)
-    // Temporarily store T_lo in unused strictly upper-right quadrant sM[0..31][32..63].
-    #pragma unroll
-    for (int e = 0; e < 8; ++e) {
-        const int idx = tid + e * 128;
-        const int r = idx >> 5;
-        const int c = idx & 31;
-        float acc = 0.0f;
-        for (int j = c; j < 32; ++j) {
-            acc += __half2float(sL[32 + r][j]) * sM[j][c];
+    if (w < 2) {
+        const int r0 = (w * 2 + 1) * 16;
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a_f;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> b_f;
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+        wmma::fill_fragment(acc, 0.0f);
+        wmma::load_matrix_sync(a_f, &sM[r0][r0], 72);
+        wmma::load_matrix_sync(b_f, &sM[w * 16][32], 72);
+        wmma::mma_sync(acc, a_f, b_f, acc);
+        wmma::store_matrix_sync(&sF[w * 16][0], acc, 32, wmma::mem_row_major);
+    }
+    __syncthreads();
+    {
+        const int r_loc = tid >> 2;
+        const int c4 = (tid & 3) * 4;
+        const int dst_r = (r_loc < 16) ? (16 + r_loc) : (48 + (r_loc - 16));
+        const int dst_c = (r_loc < 16) ? c4 : (32 + c4);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            sM[dst_r][dst_c + j] = __float2half_rn(-sF[r_loc][c4 + j]);
         }
-        sM[r][32 + c] = acc;
     }
     __syncthreads();
 
-    #pragma unroll
-    for (int e = 0; e < 8; ++e) {
-        const int idx = tid + e * 128;
-        const int r = idx >> 5;
-        const int c = idx & 31;
-        float acc = 0.0f;
-        for (int j = 0; j <= r; ++j) {
-            acc += sM[32 + r][32 + j] * sM[j][32 + c];
+    // Phase 3: WMMA 32x32 Schur complement M_lo = -M_bot @ (L_lo @ M_top) across 4 warps
+    {
+        const int mw = w >> 1;
+        const int nw = w & 1;
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a_f;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> b_f;
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+        wmma::fill_fragment(acc, 0.0f);
+        #pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            wmma::load_matrix_sync(a_f, &sL[32 + mw * 16][ks * 16], 72);
+            wmma::load_matrix_sync(b_f, &sM[ks * 16][nw * 16], 72);
+            wmma::mma_sync(acc, a_f, b_f, acc);
         }
-        sM[32 + r][c] = -acc;
+        wmma::store_matrix_sync(&sF[mw * 16][nw * 16], acc, 32, wmma::mem_row_major);
+    }
+    __syncthreads();
+    {
+        const int r = tid >> 2;
+        const int c4 = (tid & 3) * 4;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            sM[r][32 + c4 + j] = __float2half_rn(sF[r][c4 + j]);
+            sM[r][48 + c4 + j] = __float2half_rn(sF[r][16 + c4 + j]);
+        }
+    }
+    __syncthreads();
+    {
+        const int mw = w >> 1;
+        const int nw = w & 1;
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a_f;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> b_f;
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+        wmma::fill_fragment(acc, 0.0f);
+        #pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            wmma::load_matrix_sync(a_f, &sM[32 + mw * 16][32 + ks * 16], 72);
+            wmma::load_matrix_sync(b_f, &sM[ks * 16][32 + nw * 16], 72);
+            wmma::mma_sync(acc, a_f, b_f, acc);
+        }
+        wmma::store_matrix_sync(&sF[mw * 16][nw * 16], acc, 32, wmma::mem_row_major);
     }
     __syncthreads();
 
     // Write lower-triangular A_inv as coalesced __half2 stores (zero above diagonal)
+    const __half zero_h = __float2half_rn(0.0f);
     for (int idx2 = tid * 2; idx2 < 4096; idx2 += 256) {
         const int r = idx2 >> 6;
         const int c = idx2 & 63;
-        const float v0 = (r >= c) ? sM[r][c] : 0.0f;
-        const float v1 = (r >= c + 1) ? sM[r][c + 1] : 0.0f;
-        *reinterpret_cast<__half2*>(A_inv + block_base + idx2) = __floats2half2_rn(v0, v1);
+        __half2 out2;
+        __half* p = reinterpret_cast<__half*>(&out2);
+        if (r >= 32 && c < 32) {
+            p[0] = __float2half_rn(-sF[r - 32][c]);
+            p[1] = __float2half_rn(-sF[r - 32][c + 1]);
+        } else {
+            p[0] = (r >= c) ? sM[r][c] : zero_h;
+            p[1] = (r >= c + 1) ? sM[r][c + 1] : zero_h;
+        }
+        *reinterpret_cast<__half2*>(A_inv + block_base + idx2) = out2;
     }
 }
 
@@ -556,8 +604,8 @@ extern "C" int tri_inv_64_launch(
 
 // -----------------------------------------------------------------------------
 // 8. chunk_fwd_h_wmma: CUDA Tensor-Core recurrence over chunks (CHUNK=64, D=128)
-//    Grid: (4, BH), Block: 256 threads (8 warps). Each block handles V_BLOCK=32.
-//    S [128, 32] stays in 2 accumulator<16x16x16, float> fragments per warp (16 regs/thread).
+//    Grid: (2, BH), Block: 256 threads (8 warps). Each block handles V_BLOCK=64 (halves w/kd reads).
+//    S [128, 64] stays in 4 accumulator<16x16x16, float> fragments per warp (32 regs/thread).
 // -----------------------------------------------------------------------------
 __global__ void chunk_fwd_h_wmma_kernel(
     const __half* __restrict__ uw,
@@ -569,44 +617,45 @@ __global__ void chunk_fwd_h_wmma_kernel(
     int T_pad, int n_chunks
 ) {
     using namespace nvcuda;
-    const int v_tile = blockIdx.x;   // 0..3
+    const int v_tile = blockIdx.x;   // 0..1
     const int bh = blockIdx.y;       // 0..BH-1
-    const int v_base = v_tile * 32;
+    const int v_base = v_tile * 64;
     const int tid = threadIdx.x;     // 0..255
     const int w = tid >> 5;          // 0..7
 
-    __shared__ __half sW[64][136];
-    __shared__ __half sS[128][40];
-    __shared__ __half sV[64][40];
-    __shared__ float sF[64][32];
+    __shared__ union {
+        __half w[64][136];
+        float f[64][64];
+    } u;
+    __shared__ __half sS[128][72];
+    __shared__ __half sV[64][72];
 
-    wmma::fragment<wmma::accumulator, 16, 16, 16, float> S_frag[2];
-    wmma::fill_fragment(S_frag[0], 0.0f);
-    wmma::fill_fragment(S_frag[1], 0.0f);
-
-    const int u_r = tid >> 2;          // 0..63
-    const int u_c8 = (tid & 3) * 8;    // 0, 8, 16, 24
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> S_frag[4];
+    #pragma unroll
+    for (int v = 0; v < 4; ++v) wmma::fill_fragment(S_frag[v], 0.0f);
 
     for (int c_idx = 0; c_idx < n_chunks; ++c_idx) {
         const size_t chunk_id = (size_t)bh * n_chunks + c_idx;
         const size_t h_base = chunk_id * 128 * 128 + v_base;
 
-        // 1a. Store top half of S_frag (warps 0..3 -> k=0..63) to sF, h_all, sS
+        // 1a. Store top half of S_frag (warps 0..3 -> k=0..63) to u.f, h_all, sS
         if (w < 4) {
-            wmma::store_matrix_sync(&sF[w * 16][0], S_frag[0], 32, wmma::mem_row_major);
-            wmma::store_matrix_sync(&sF[w * 16][16], S_frag[1], 32, wmma::mem_row_major);
+            #pragma unroll
+            for (int v = 0; v < 4; ++v) {
+                wmma::store_matrix_sync(&u.f[w * 16][v * 16], S_frag[v], 64, wmma::mem_row_major);
+            }
         }
         __syncthreads();
-        {
-            const int r = tid >> 2;
-            const int c8 = (tid & 3) * 8;
-            const __half2 h0 = __floats2half2_rn(sF[r][c8 + 0], sF[r][c8 + 1]);
-            const __half2 h1 = __floats2half2_rn(sF[r][c8 + 2], sF[r][c8 + 3]);
-            const __half2 h2 = __floats2half2_rn(sF[r][c8 + 4], sF[r][c8 + 5]);
-            const __half2 h3 = __floats2half2_rn(sF[r][c8 + 6], sF[r][c8 + 7]);
+        for (int iter = 0; iter < 2; ++iter) {
+            const int idx = tid + iter * 256;
+            const int r = idx >> 3;         // 0..63
+            const int c8 = (idx & 7) * 8;   // 0,8..56
             uint4 pack;
             __half2* p2 = reinterpret_cast<__half2*>(&pack);
-            p2[0] = h0; p2[1] = h1; p2[2] = h2; p2[3] = h3;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                p2[j] = __floats2half2_rn(u.f[r][c8 + 2 * j], u.f[r][c8 + 2 * j + 1]);
+            }
             *reinterpret_cast<uint4*>(&sS[r][c8]) = pack;
             *reinterpret_cast<uint4*>(h_all + h_base + (size_t)r * 128 + c8) = pack;
         }
@@ -614,71 +663,80 @@ __global__ void chunk_fwd_h_wmma_kernel(
 
         // 1b. Store bottom half of S_frag (warps 4..7 -> k=64..127)
         if (w >= 4) {
-            wmma::store_matrix_sync(&sF[(w - 4) * 16][0], S_frag[0], 32, wmma::mem_row_major);
-            wmma::store_matrix_sync(&sF[(w - 4) * 16][16], S_frag[1], 32, wmma::mem_row_major);
+            #pragma unroll
+            for (int v = 0; v < 4; ++v) {
+                wmma::store_matrix_sync(&u.f[(w - 4) * 16][v * 16], S_frag[v], 64, wmma::mem_row_major);
+            }
         }
         __syncthreads();
-        {
-            const int r = tid >> 2;
-            const int c8 = (tid & 3) * 8;
-            const __half2 h0 = __floats2half2_rn(sF[r][c8 + 0], sF[r][c8 + 1]);
-            const __half2 h1 = __floats2half2_rn(sF[r][c8 + 2], sF[r][c8 + 3]);
-            const __half2 h2 = __floats2half2_rn(sF[r][c8 + 4], sF[r][c8 + 5]);
-            const __half2 h3 = __floats2half2_rn(sF[r][c8 + 6], sF[r][c8 + 7]);
+        for (int iter = 0; iter < 2; ++iter) {
+            const int idx = tid + iter * 256;
+            const int r = idx >> 3;
+            const int c8 = (idx & 7) * 8;
             uint4 pack;
             __half2* p2 = reinterpret_cast<__half2*>(&pack);
-            p2[0] = h0; p2[1] = h1; p2[2] = h2; p2[3] = h3;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                p2[j] = __floats2half2_rn(u.f[r][c8 + 2 * j], u.f[r][c8 + 2 * j + 1]);
+            }
             *reinterpret_cast<uint4*>(&sS[64 + r][c8]) = pack;
             *reinterpret_cast<uint4*>(h_all + h_base + (size_t)(64 + r) * 128 + c8) = pack;
         }
         __syncthreads();
 
-        // 2. Load w [64, 128] into sW using 4 uint4 loads per thread
+        // 2. Load w [64, 128] into u.w using 4 uint4 loads per thread
         const __half* uw_ptr = uw + chunk_id * 64 * 256;
         #pragma unroll
         for (int iter = 0; iter < 4; ++iter) {
             const int idx = tid + iter * 256;
             const int r = idx >> 4;
             const int c8 = (idx & 15) * 8;
-            *reinterpret_cast<uint4*>(&sW[r][c8]) =
+            *reinterpret_cast<uint4*>(&u.w[r][c8]) =
                 *reinterpret_cast<const uint4*>(uw_ptr + (size_t)r * 256 + 128 + c8);
         }
         __syncthreads();
 
-        // 3. Compute w @ S [64, 32] (warp w computes [16, 16] tile (m=w>>1, n=w&1))
+        // 3. Compute w @ S [64, 64] (8 warps x 2 [16,16] tiles each)
         {
-            const int m = w >> 1;
-            const int n = w & 1;
-            wmma::fragment<wmma::accumulator, 16, 16, 16, float> ws_acc;
-            wmma::fill_fragment(ws_acc, 0.0f);
+            const int m = w >> 1;          // 0..3
+            const int n0 = (w & 1) * 2;    // 0 or 2
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> ws_acc[2];
+            wmma::fill_fragment(ws_acc[0], 0.0f);
+            wmma::fill_fragment(ws_acc[1], 0.0f);
             wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a_w;
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> b_s;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> b_s0, b_s1;
             #pragma unroll
             for (int k_step = 0; k_step < 8; ++k_step) {
-                wmma::load_matrix_sync(a_w, &sW[m * 16][k_step * 16], 136);
-                wmma::load_matrix_sync(b_s, &sS[k_step * 16][n * 16], 40);
-                wmma::mma_sync(ws_acc, a_w, b_s, ws_acc);
+                wmma::load_matrix_sync(a_w, &u.w[m * 16][k_step * 16], 136);
+                wmma::load_matrix_sync(b_s0, &sS[k_step * 16][(n0 + 0) * 16], 72);
+                wmma::load_matrix_sync(b_s1, &sS[k_step * 16][(n0 + 1) * 16], 72);
+                wmma::mma_sync(ws_acc[0], a_w, b_s0, ws_acc[0]);
+                wmma::mma_sync(ws_acc[1], a_w, b_s1, ws_acc[1]);
             }
-            wmma::store_matrix_sync(&sF[m * 16][n * 16], ws_acc, 32, wmma::mem_row_major);
+            __syncthreads();
+            wmma::store_matrix_sync(&u.f[m * 16][(n0 + 0) * 16], ws_acc[0], 64, wmma::mem_row_major);
+            wmma::store_matrix_sync(&u.f[m * 16][(n0 + 1) * 16], ws_acc[1], 64, wmma::mem_row_major);
         }
         __syncthreads();
 
-        // 4. vn = u - (w @ S), store to sV and vn_out; concurrently load kd into sW
-        {
-            const uint4 u_pack = *reinterpret_cast<const uint4*>(uw_ptr + (size_t)u_r * 256 + v_base + u_c8);
+        // 4. vn = u - u.f, write to sV and vn_out; then load kd into u.w
+        for (int iter = 0; iter < 2; ++iter) {
+            const int idx = tid + iter * 256;
+            const int r = idx >> 3;
+            const int c8 = (idx & 7) * 8;
+            const uint4 u_pack = *reinterpret_cast<const uint4*>(uw_ptr + (size_t)r * 256 + v_base + c8);
             const __half2* u2 = reinterpret_cast<const __half2*>(&u_pack);
             uint4 vn_pack;
             __half2* vn2 = reinterpret_cast<__half2*>(&vn_pack);
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const float2 uf = __half22float2(u2[j]);
-                const float v0 = uf.x - sF[u_r][u_c8 + 2 * j + 0];
-                const float v1 = uf.y - sF[u_r][u_c8 + 2 * j + 1];
-                vn2[j] = __floats2half2_rn(v0, v1);
+                vn2[j] = __floats2half2_rn(uf.x - u.f[r][c8 + 2 * j], uf.y - u.f[r][c8 + 2 * j + 1]);
             }
-            *reinterpret_cast<uint4*>(&sV[u_r][u_c8]) = vn_pack;
-            *reinterpret_cast<uint4*>(vn_out + chunk_id * 64 * 128 + (size_t)u_r * 128 + v_base + u_c8) = vn_pack;
+            *reinterpret_cast<uint4*>(&sV[r][c8]) = vn_pack;
+            *reinterpret_cast<uint4*>(vn_out + chunk_id * 64 * 128 + (size_t)r * 128 + v_base + c8) = vn_pack;
         }
+        __syncthreads();
         {
             const __half* kd_ptr = kd + ((size_t)bh * T_pad + (size_t)c_idx * 64) * 128;
             #pragma unroll
@@ -686,7 +744,7 @@ __global__ void chunk_fwd_h_wmma_kernel(
                 const int idx = tid + iter * 256;
                 const int r = idx >> 4;
                 const int c8 = (idx & 15) * 8;
-                *reinterpret_cast<uint4*>(&sW[r][c8]) =
+                *reinterpret_cast<uint4*>(&u.w[r][c8]) =
                     *reinterpret_cast<const uint4*>(kd_ptr + (size_t)r * 128 + c8);
             }
         }
@@ -695,20 +753,21 @@ __global__ void chunk_fwd_h_wmma_kernel(
         // 5. Update S_frag = S_frag * exp(gc_last) + kd^T @ vn
         const float cd = __expf(gc_last[chunk_id]);
         #pragma unroll
-        for (int e = 0; e < S_frag[0].num_elements; ++e) {
-            S_frag[0].x[e] *= cd;
-            S_frag[1].x[e] *= cd;
+        for (int v = 0; v < 4; ++v) {
+            #pragma unroll
+            for (int e = 0; e < S_frag[v].num_elements; ++e) S_frag[v].x[e] *= cd;
         }
         {
             wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::col_major> a_kdT;
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> b_vn0, b_vn1;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> b_vn;
             #pragma unroll
             for (int t_step = 0; t_step < 4; ++t_step) {
-                wmma::load_matrix_sync(a_kdT, &sW[t_step * 16][w * 16], 136);
-                wmma::load_matrix_sync(b_vn0, &sV[t_step * 16][0], 40);
-                wmma::load_matrix_sync(b_vn1, &sV[t_step * 16][16], 40);
-                wmma::mma_sync(S_frag[0], a_kdT, b_vn0, S_frag[0]);
-                wmma::mma_sync(S_frag[1], a_kdT, b_vn1, S_frag[1]);
+                wmma::load_matrix_sync(a_kdT, &u.w[t_step * 16][w * 16], 136);
+                #pragma unroll
+                for (int v = 0; v < 4; ++v) {
+                    wmma::load_matrix_sync(b_vn, &sV[t_step * 16][v * 16], 72);
+                    wmma::mma_sync(S_frag[v], a_kdT, b_vn, S_frag[v]);
+                }
             }
         }
         __syncthreads();
@@ -717,27 +776,33 @@ __global__ void chunk_fwd_h_wmma_kernel(
     // Store final fp32 state_out [BH, 128, 128]
     float* st_ptr = state_out + (size_t)bh * 128 * 128 + v_base;
     if (w < 4) {
-        wmma::store_matrix_sync(&sF[w * 16][0], S_frag[0], 32, wmma::mem_row_major);
-        wmma::store_matrix_sync(&sF[w * 16][16], S_frag[1], 32, wmma::mem_row_major);
+        #pragma unroll
+        for (int v = 0; v < 4; ++v) {
+            wmma::store_matrix_sync(&u.f[w * 16][v * 16], S_frag[v], 64, wmma::mem_row_major);
+        }
     }
     __syncthreads();
-    {
-        const int r = tid >> 2;
-        const int c8 = (tid & 3) * 8;
-        *reinterpret_cast<float4*>(st_ptr + (size_t)r * 128 + c8 + 0) = *reinterpret_cast<const float4*>(&sF[r][c8 + 0]);
-        *reinterpret_cast<float4*>(st_ptr + (size_t)r * 128 + c8 + 4) = *reinterpret_cast<const float4*>(&sF[r][c8 + 4]);
+    for (int iter = 0; iter < 2; ++iter) {
+        const int idx = tid + iter * 256;
+        const int r = idx >> 3;
+        const int c8 = (idx & 7) * 8;
+        *reinterpret_cast<float4*>(st_ptr + (size_t)r * 128 + c8 + 0) = *reinterpret_cast<const float4*>(&u.f[r][c8 + 0]);
+        *reinterpret_cast<float4*>(st_ptr + (size_t)r * 128 + c8 + 4) = *reinterpret_cast<const float4*>(&u.f[r][c8 + 4]);
     }
     __syncthreads();
     if (w >= 4) {
-        wmma::store_matrix_sync(&sF[(w - 4) * 16][0], S_frag[0], 32, wmma::mem_row_major);
-        wmma::store_matrix_sync(&sF[(w - 4) * 16][16], S_frag[1], 32, wmma::mem_row_major);
+        #pragma unroll
+        for (int v = 0; v < 4; ++v) {
+            wmma::store_matrix_sync(&u.f[(w - 4) * 16][v * 16], S_frag[v], 64, wmma::mem_row_major);
+        }
     }
     __syncthreads();
-    {
-        const int r = tid >> 2;
-        const int c8 = (tid & 3) * 8;
-        *reinterpret_cast<float4*>(st_ptr + (size_t)(64 + r) * 128 + c8 + 0) = *reinterpret_cast<const float4*>(&sF[r][c8 + 0]);
-        *reinterpret_cast<float4*>(st_ptr + (size_t)(64 + r) * 128 + c8 + 4) = *reinterpret_cast<const float4*>(&sF[r][c8 + 4]);
+    for (int iter = 0; iter < 2; ++iter) {
+        const int idx = tid + iter * 256;
+        const int r = idx >> 3;
+        const int c8 = (idx & 7) * 8;
+        *reinterpret_cast<float4*>(st_ptr + (size_t)(64 + r) * 128 + c8 + 0) = *reinterpret_cast<const float4*>(&u.f[r][c8 + 0]);
+        *reinterpret_cast<float4*>(st_ptr + (size_t)(64 + r) * 128 + c8 + 4) = *reinterpret_cast<const float4*>(&u.f[r][c8 + 4]);
     }
 }
 
@@ -747,7 +812,7 @@ extern "C" int chunk_fwd_h_wmma_launch(
     int BH, int T_pad, int n_chunks, void* stream
 ) {
     dim3 block(256);
-    dim3 grid(4, BH);
+    dim3 grid(2, BH);
     chunk_fwd_h_wmma_kernel<<<grid, block, 0, (cudaStream_t)stream>>>(
         (const __half*)uw, (const __half*)kd, (const float*)gc_last,
         (__half*)h_all, (__half*)vn_out, (float*)state_out,
@@ -760,10 +825,13 @@ extern "C" int chunk_fwd_h_wmma_launch(
 // 9. fused_prep_decay_64: fuses prepare_gdn_prefill + _chunk_decay_prep into 1 pass.
 //    Zero intermediate v_h, g_f, beta_f HBM buffers. Grid: (n_chunks, BH), Block: 128.
 // -----------------------------------------------------------------------------
-__global__ void fused_prep_decay_64_kernel(
+template <bool FROM_QZBA>
+__global__ void fused_prep_decay_64_kernel_impl(
     const __nv_bfloat16* __restrict__ qkv,
     const __nv_bfloat16* __restrict__ a_in,
     const __nv_bfloat16* __restrict__ b_in,
+    const __half* __restrict__ qzba,
+    int qzba_stride, int b_off, int a_off,
     const float* __restrict__ A_log,
     const float* __restrict__ dt_bias,
     __half* __restrict__ q_out,
@@ -797,8 +865,15 @@ __global__ void fused_prep_decay_64_kernel(
     if (tid < 64) {
         const int t = c_idx * 64 + tid;
         if (t < T) {
-            const float a_val = __bfloat162float(a_in[((size_t)b * T + t) * H + h]);
-            const float b_val = __bfloat162float(b_in[((size_t)b * T + t) * H + h]);
+            float a_val, b_val;
+            if constexpr (FROM_QZBA) {
+                const size_t q_row = ((size_t)b * T + t) * qzba_stride;
+                a_val = __half2float(qzba[q_row + a_off + h]);
+                b_val = __half2float(qzba[q_row + b_off + h]);
+            } else {
+                a_val = __bfloat162float(a_in[((size_t)b * T + t) * H + h]);
+                b_val = __bfloat162float(b_in[((size_t)b * T + t) * H + h]);
+            }
             const float x_sp = a_val + dt_bias[h];
             const float sp = (x_sp > 20.0f) ? x_sp : log1pf(expf(x_sp));
             val = -expf(A_log[h]) * sp;
@@ -915,8 +990,29 @@ extern "C" int fused_prep_decay_64_launch(
 ) {
     dim3 block(128);
     dim3 grid(n_chunks, B * H);
-    fused_prep_decay_64_kernel<<<grid, block, 0, (cudaStream_t)stream>>>(
+    fused_prep_decay_64_kernel_impl<false><<<grid, block, 0, (cudaStream_t)stream>>>(
         (const __nv_bfloat16*)qkv, (const __nv_bfloat16*)a, (const __nv_bfloat16*)b,
+        nullptr, 0, 0, 0,
+        (const float*)A_log, (const float*)dt_bias,
+        (__half*)q_out, (__half*)k_out, (__half*)qd_out, (__half*)kd_out,
+        (__half*)kb_out, (__half*)rhs_out, (float*)gc_all, (float*)gc_last,
+        B, T, T_pad, n_chunks, H, D
+    );
+    return (int)cudaGetLastError();
+}
+
+extern "C" int fused_prep_decay_64_qzba_launch(
+    const void* qkv, const void* qzba, int qzba_stride, int b_off, int a_off,
+    const void* A_log, const void* dt_bias,
+    void* q_out, void* k_out, void* qd_out, void* kd_out,
+    void* kb_out, void* rhs_out, void* gc_all, void* gc_last,
+    int B, int T, int T_pad, int n_chunks, int H, int D, void* stream
+) {
+    dim3 block(128);
+    dim3 grid(n_chunks, B * H);
+    fused_prep_decay_64_kernel_impl<true><<<grid, block, 0, (cudaStream_t)stream>>>(
+        (const __nv_bfloat16*)qkv, nullptr, nullptr,
+        (const __half*)qzba, qzba_stride, b_off, a_off,
         (const float*)A_log, (const float*)dt_bias,
         (__half*)q_out, (__half*)k_out, (__half*)qd_out, (__half*)kd_out,
         (__half*)kb_out, (__half*)rhs_out, (float*)gc_all, (float*)gc_last,
@@ -1261,6 +1357,7 @@ __global__ void conv1d_decode_strided_fp16_kernel(
     q1_out[(size_t)b * C + c] = __float2bfloat16_rn(acc / (1.0f + expf(-acc)));
 }
 
+// Restore 2-warp scalar gdn_decode_strided_fp16_kernel (283 GB/s on T4, 5.23x slot)
 __global__ void gdn_decode_strided_fp16_kernel(
     const __nv_bfloat16* __restrict__ qkv,
     const __half* __restrict__ qzba,
@@ -1736,6 +1833,130 @@ extern "C" int gqa_flash_decode_launch(
     return (int)cudaGetLastError();
 }
 
+// Zero-copy prefill conv1d reading directly from qzba [B, T, qzba_stride] fp16
+// and saving exact bf16 conv_state [B, C, 4] inside the last timestep tile.
+template <int TILE_T>
+__global__ void conv1d_prefill_qzba_fp16_kernel(
+    const __half* __restrict__ qzba,
+    const __nv_bfloat16* __restrict__ weight,
+    __nv_bfloat16* __restrict__ y,
+    __nv_bfloat16* __restrict__ conv_state,
+    int B, int T, int C, int qzba_stride
+) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t0 = blockIdx.y * TILE_T;
+    const int b = blockIdx.z;
+    if (c >= C || t0 >= T || b >= B) return;
+
+    const uint2 w_u2 = __ldg(reinterpret_cast<const uint2*>(weight + (size_t)c * 4));
+    const __nv_bfloat16* w_bf = reinterpret_cast<const __nv_bfloat16*>(&w_u2);
+    const float w0 = __bfloat162float(w_bf[0]);
+    const float w1 = __bfloat162float(w_bf[1]);
+    const float w2 = __bfloat162float(w_bf[2]);
+    const float w3 = __bfloat162float(w_bf[3]);
+
+    const size_t x_base = (size_t)b * T * qzba_stride + c;
+    const size_t y_base = (size_t)b * T * C + c;
+    float xm3 = (t0 >= 3) ? __half2float(qzba[x_base + (size_t)(t0 - 3) * qzba_stride]) : 0.0f;
+    float xm2 = (t0 >= 2) ? __half2float(qzba[x_base + (size_t)(t0 - 2) * qzba_stride]) : 0.0f;
+    float xm1 = (t0 >= 1) ? __half2float(qzba[x_base + (size_t)(t0 - 1) * qzba_stride]) : 0.0f;
+
+    const int t_end = (t0 + TILE_T < T) ? (t0 + TILE_T) : T;
+    for (int t = t0; t < t_end; ++t) {
+        const float x0 = __half2float(qzba[x_base + (size_t)t * qzba_stride]);
+        const float acc = w0 * xm3 + w1 * xm2 + w2 * xm1 + w3 * x0;
+        const float silu = acc / (1.0f + expf(-acc));
+        y[y_base + (size_t)t * C] = __float2bfloat16_rn(silu);
+        if (t == T - 1) {
+            uint2 st_u2;
+            __nv_bfloat162* st2 = reinterpret_cast<__nv_bfloat162*>(&st_u2);
+            st2[0] = __floats2bfloat162_rn(xm3, xm2);
+            st2[1] = __floats2bfloat162_rn(xm1, x0);
+            *reinterpret_cast<uint2*>(conv_state + ((size_t)b * C + c) * 4) = st_u2;
+        }
+        xm3 = xm2;
+        xm2 = xm1;
+        xm1 = x0;
+    }
+}
+
+extern "C" int conv1d_prefill_qzba_fp16_launch(
+    const void* qzba, const void* weight, void* y, void* conv_state,
+    int B, int T, int C, int qzba_stride, void* stream
+) {
+    const int threads = 256;
+    const int TILE_T = 8;
+    dim3 block(threads);
+    dim3 grid((C + threads - 1) / threads, (T + TILE_T - 1) / TILE_T, B);
+    conv1d_prefill_qzba_fp16_kernel<TILE_T><<<grid, block, 0, (cudaStream_t)stream>>>(
+        (const __half*)qzba, (const __nv_bfloat16*)weight,
+        (__nv_bfloat16*)y, (__nv_bfloat16*)conv_state, B, T, C, qzba_stride
+    );
+    return (int)cudaGetLastError();
+}
+
+// Fuses cast_transpose_o (o_h [B*H, T_pad, D] fp16 -> [B, T, H, D])
+// + gated_rmsnorm reading z directly from qzba [B, T, qzba_stride] fp16 -> y_out [B, T, H*D] fp16
+__global__ void cast_transpose_gated_rmsnorm_fp16_kernel(
+    const __half* __restrict__ o_h,
+    const __half* __restrict__ qzba,
+    const float* __restrict__ w,
+    __half* __restrict__ y_out,
+    int B, int T, int T_pad, int H, int qzba_stride, int z_off, float eps
+) {
+    const int t = blockIdx.x * 4 + threadIdx.y;
+    const int bh = blockIdx.y;
+    if (t >= T) return;
+    const int b = bh / H;
+    const int h = bh % H;
+    const int lane = threadIdx.x;  // 0..31, 4 elements per lane (D=128)
+
+    const size_t in_idx = ((size_t)bh * T_pad + t) * 128 + lane * 4;
+    const size_t z_idx = ((size_t)b * T + t) * qzba_stride + z_off + (size_t)h * 128 + lane * 4;
+    const size_t out_idx = (((size_t)b * T + t) * H + h) * 128 + lane * 4;
+
+    const uint2 o_u2 = *reinterpret_cast<const uint2*>(o_h + in_idx);
+    const uint2 z_u2 = *reinterpret_cast<const uint2*>(qzba + z_idx);
+    const float4 w_f4 = __ldg(reinterpret_cast<const float4*>(w + lane * 4));
+
+    const __half2* o2 = reinterpret_cast<const __half2*>(&o_u2);
+    const __half2* z2 = reinterpret_cast<const __half2*>(&z_u2);
+    const float2 xf0 = __half22float2(o2[0]), xf1 = __half22float2(o2[1]);
+    const float2 zf0 = __half22float2(z2[0]), zf1 = __half22float2(z2[1]);
+
+    float ss = xf0.x * xf0.x + xf0.y * xf0.y + xf1.x * xf1.x + xf1.y * xf1.y;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        ss += __shfl_xor_sync(0xffffffffu, ss, off);
+    }
+    const float r = rsqrtf(ss * (1.0f / 128.0f) + eps);
+
+    uint2 out_u2;
+    __half2* out2 = reinterpret_cast<__half2*>(&out_u2);
+    out2[0] = __floats2half2_rn(
+        w_f4.x * xf0.x * r * (zf0.x / (1.0f + expf(-zf0.x))),
+        w_f4.y * xf0.y * r * (zf0.y / (1.0f + expf(-zf0.y)))
+    );
+    out2[1] = __floats2half2_rn(
+        w_f4.z * xf1.x * r * (zf1.x / (1.0f + expf(-zf1.x))),
+        w_f4.w * xf1.y * r * (zf1.y / (1.0f + expf(-zf1.y)))
+    );
+    *reinterpret_cast<uint2*>(y_out + out_idx) = out_u2;
+}
+
+extern "C" int cast_transpose_gated_rmsnorm_fp16_launch(
+    const void* o_h, const void* qzba, const void* w, void* y_out,
+    int B, int T, int T_pad, int H, int qzba_stride, int z_off, float eps, void* stream
+) {
+    dim3 block(32, 4);
+    dim3 grid((T + 3) / 4, B * H);
+    cast_transpose_gated_rmsnorm_fp16_kernel<<<grid, block, 0, (cudaStream_t)stream>>>(
+        (const __half*)o_h, (const __half*)qzba, (const float*)w, (__half*)y_out,
+        B, T, T_pad, H, qzba_stride, z_off, eps
+    );
+    return (int)cudaGetLastError();
+}
+
 // -----------------------------------------------------------------------------
 // 12. W8A16 Group-128 GEMV (B <= 8) and WMMA Small-Batch GEMM (B > 8)
 //     W_q: [N, K] int8, scales: [N, K/128] fp16, x: [B, K] fp16 -> out [B, N] fp16
@@ -1802,92 +2023,164 @@ __global__ void w8a16_gemv_g128_kernel(
     }
 }
 
+template <int SPLIT_K>
 __global__ void w8a16_wmma_g128_kernel(
     const __half* __restrict__ x,
     const int8_t* __restrict__ W_q,
     const __half* __restrict__ scales,
     __half* __restrict__ out,
+    float* __restrict__ partial,
     int B, int N, int K
 ) {
     using namespace nvcuda;
-    const int tid = threadIdx.x;    // 0..255 (8 warps)
-    const int w = tid >> 5;         // 0..7
-    const int m_w = w >> 2;         // 0..1
-    const int n_w = w & 3;          // 0..3
+    const int tid = threadIdx.x;    // 0..127 (4 warps: 2 M x 2 N, 2 N-tiles/warp)
+    const int w = tid >> 5;         // 0..3
+    const int m_w = w >> 1;         // 0..1
+    const int n_w = w & 1;          // 0..1
     const int n0 = blockIdx.x * 64;
     const int m0 = blockIdx.y * 32;
+    const int sk = blockIdx.z;
 
-    __shared__ __half sX[32][72];
-    __shared__ __half sW[64][72];
-    __shared__ float sOut[32][64];
+    __shared__ union {
+        struct {
+            __half sX[32][72];
+            __half sW[64][72];
+        } tile;
+        float sOut[32][64];
+    } smem;
 
-    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
-    wmma::fill_fragment(acc, 0.0f);
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc0, acc1;
+    wmma::fill_fragment(acc0, 0.0f);
+    wmma::fill_fragment(acc1, 0.0f);
 
     const int n_groups = K >> 7;
-    const int x_r = tid >> 3;          // 0..31
-    const int x_c8 = (tid & 7) * 8;    // 0, 8, ..., 56
-    const int w_r = tid >> 2;          // 0..63
-    const int w_c16 = (tid & 3) * 16;  // 0, 16, 32, 48
-
+    const int r = tid >> 2;           // 0..31
+    const int c16 = (tid & 3) * 16;   // 0, 16, 32, 48
     const uint4 zero_u4 = make_uint4(0, 0, 0, 0);
+    const __half2 sub1152 = __floats2half2_rn(-1152.0f, -1152.0f);
 
-    for (int k0 = 0; k0 < K; k0 += 64) {
-        if (m0 + x_r < B) {
-            *reinterpret_cast<uint4*>(&sX[x_r][x_c8]) =
-                *reinterpret_cast<const uint4*>(x + (size_t)(m0 + x_r) * K + k0 + x_c8);
-        } else {
-            *reinterpret_cast<uint4*>(&sX[x_r][x_c8]) = zero_u4;
-        }
+    const int k_groups_per_split = (n_groups + SPLIT_K - 1) / SPLIT_K;
+    const int k_start = sk * k_groups_per_split * 128;
+    const int k_end = min(K, (sk + 1) * k_groups_per_split * 128);
+    const bool valid_m = (m0 + r < B);
 
-        const int row_n = n0 + w_r;
+    auto load_w_half = [&](int row_n, int s_row, int k0) __attribute__((always_inline)) {
         if (row_n < N) {
-            const int4 w4 = *reinterpret_cast<const int4*>(W_q + (size_t)row_n * K + k0 + w_c16);
-            const int8_t* wb = reinterpret_cast<const int8_t*>(&w4);
-            const float sc = __half2float(__ldg(&scales[(size_t)row_n * n_groups + (k0 >> 7)]));
+            const int4 w4 = *reinterpret_cast<const int4*>(W_q + (size_t)row_n * K + k0 + c16);
+            const __half sc_h = __ldg(&scales[(size_t)row_n * n_groups + (k0 >> 7)]);
+            const __half2 sc2 = __half2half2(sc_h);
+            const unsigned int* w32 = reinterpret_cast<const unsigned int*>(&w4);
             uint4 h_lo, h_hi;
             __half2* p_lo = reinterpret_cast<__half2*>(&h_lo);
             __half2* p_hi = reinterpret_cast<__half2*>(&h_hi);
             #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                p_lo[j] = __floats2half2_rn((float)wb[2 * j] * sc, (float)wb[2 * j + 1] * sc);
-                p_hi[j] = __floats2half2_rn((float)wb[8 + 2 * j] * sc, (float)wb[8 + 2 * j + 1] * sc);
+            for (int j = 0; j < 2; ++j) {
+                const unsigned int u0 = w32[j] ^ 0x80808080u;
+                const unsigned int t0 = __byte_perm(u0, 0x64646464u, 0x5140u);
+                const unsigned int t1 = __byte_perm(u0, 0x64646464u, 0x7362u);
+                p_lo[2 * j + 0] = __hmul2(__hadd2(*reinterpret_cast<const __half2*>(&t0), sub1152), sc2);
+                p_lo[2 * j + 1] = __hmul2(__hadd2(*reinterpret_cast<const __half2*>(&t1), sub1152), sc2);
+
+                const unsigned int u1 = w32[j + 2] ^ 0x80808080u;
+                const unsigned int s0 = __byte_perm(u1, 0x64646464u, 0x5140u);
+                const unsigned int s1 = __byte_perm(u1, 0x64646464u, 0x7362u);
+                p_hi[2 * j + 0] = __hmul2(__hadd2(*reinterpret_cast<const __half2*>(&s0), sub1152), sc2);
+                p_hi[2 * j + 1] = __hmul2(__hadd2(*reinterpret_cast<const __half2*>(&s1), sub1152), sc2);
             }
-            *reinterpret_cast<uint4*>(&sW[w_r][w_c16 + 0]) = h_lo;
-            *reinterpret_cast<uint4*>(&sW[w_r][w_c16 + 8]) = h_hi;
+            *reinterpret_cast<uint4*>(&smem.tile.sW[s_row][c16 + 0]) = h_lo;
+            *reinterpret_cast<uint4*>(&smem.tile.sW[s_row][c16 + 8]) = h_hi;
         } else {
-            *reinterpret_cast<uint4*>(&sW[w_r][w_c16 + 0]) = zero_u4;
-            *reinterpret_cast<uint4*>(&sW[w_r][w_c16 + 8]) = zero_u4;
+            *reinterpret_cast<uint4*>(&smem.tile.sW[s_row][c16 + 0]) = zero_u4;
+            *reinterpret_cast<uint4*>(&smem.tile.sW[s_row][c16 + 8]) = zero_u4;
         }
+    };
+
+    for (int k0 = k_start; k0 < k_end; k0 += 64) {
+        if (valid_m) {
+            const __half* xp = x + (size_t)(m0 + r) * K + k0 + c16;
+            *reinterpret_cast<uint4*>(&smem.tile.sX[r][c16 + 0]) = *reinterpret_cast<const uint4*>(xp + 0);
+            *reinterpret_cast<uint4*>(&smem.tile.sX[r][c16 + 8]) = *reinterpret_cast<const uint4*>(xp + 8);
+        } else {
+            *reinterpret_cast<uint4*>(&smem.tile.sX[r][c16 + 0]) = zero_u4;
+            *reinterpret_cast<uint4*>(&smem.tile.sX[r][c16 + 8]) = zero_u4;
+        }
+
+        load_w_half(n0 + r, r, k0);
+        load_w_half(n0 + 32 + r, 32 + r, k0);
         __syncthreads();
 
         wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a_f;
-        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b_f;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b_f0, b_f1;
         #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
-            wmma::load_matrix_sync(a_f, &sX[m_w * 16][ks * 16], 72);
-            wmma::load_matrix_sync(b_f, &sW[n_w * 16][ks * 16], 72);
-            wmma::mma_sync(acc, a_f, b_f, acc);
+            wmma::load_matrix_sync(a_f, &smem.tile.sX[m_w * 16][ks * 16], 72);
+            wmma::load_matrix_sync(b_f0, &smem.tile.sW[n_w * 16][ks * 16], 72);
+            wmma::mma_sync(acc0, a_f, b_f0, acc0);
+            wmma::load_matrix_sync(b_f1, &smem.tile.sW[32 + n_w * 16][ks * 16], 72);
+            wmma::mma_sync(acc1, a_f, b_f1, acc1);
         }
         __syncthreads();
     }
 
-    wmma::store_matrix_sync(&sOut[m_w * 16][n_w * 16], acc, 64, wmma::mem_row_major);
+    wmma::store_matrix_sync(&smem.sOut[m_w * 16][n_w * 16], acc0, 64, wmma::mem_row_major);
+    wmma::store_matrix_sync(&smem.sOut[m_w * 16][32 + n_w * 16], acc1, 64, wmma::mem_row_major);
     __syncthreads();
 
-    if (m0 + x_r < B && n0 + x_c8 < N) {
-        uint4 out_u4;
-        __half2* o2 = reinterpret_cast<__half2*>(&out_u4);
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            o2[j] = __floats2half2_rn(sOut[x_r][x_c8 + 2 * j], sOut[x_r][x_c8 + 2 * j + 1]);
+    if (valid_m && n0 + c16 < N) {
+        if constexpr (SPLIT_K == 1) {
+            uint4 out0, out1;
+            __half2* o0 = reinterpret_cast<__half2*>(&out0);
+            __half2* o1 = reinterpret_cast<__half2*>(&out1);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                o0[j] = __floats2half2_rn(smem.sOut[r][c16 + 2 * j], smem.sOut[r][c16 + 2 * j + 1]);
+                o1[j] = __floats2half2_rn(smem.sOut[r][c16 + 8 + 2 * j], smem.sOut[r][c16 + 8 + 2 * j + 1]);
+            }
+            __half* dst = out + (size_t)(m0 + r) * N + n0 + c16;
+            *reinterpret_cast<uint4*>(dst + 0) = out0;
+            *reinterpret_cast<uint4*>(dst + 8) = out1;
+        } else {
+            float* p_dst = partial + ((size_t)(sk * B + m0 + r) * N + n0 + c16);
+            *reinterpret_cast<float4*>(p_dst + 0) = *reinterpret_cast<const float4*>(&smem.sOut[r][c16 + 0]);
+            *reinterpret_cast<float4*>(p_dst + 4) = *reinterpret_cast<const float4*>(&smem.sOut[r][c16 + 4]);
+            *reinterpret_cast<float4*>(p_dst + 8) = *reinterpret_cast<const float4*>(&smem.sOut[r][c16 + 8]);
+            *reinterpret_cast<float4*>(p_dst + 12) = *reinterpret_cast<const float4*>(&smem.sOut[r][c16 + 12]);
         }
-        *reinterpret_cast<uint4*>(out + (size_t)(m0 + x_r) * N + n0 + x_c8) = out_u4;
     }
 }
 
+template <int SPLIT_K>
+__global__ void w8a16_splitk_reduce_kernel(
+    const float* __restrict__ partial,
+    __half* __restrict__ out,
+    int B, int N
+) {
+    const int n8 = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
+    const int b = blockIdx.y;
+    if (n8 >= N || b >= B) return;
+
+    float sum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    const size_t stride = (size_t)B * N;
+    const size_t base = (size_t)b * N + n8;
+    #pragma unroll
+    for (int s = 0; s < SPLIT_K; ++s) {
+        const float* sp = partial + (size_t)s * stride + base;
+        const float4 f0 = *reinterpret_cast<const float4*>(sp + 0);
+        const float4 f1 = *reinterpret_cast<const float4*>(sp + 4);
+        sum[0] += f0.x; sum[1] += f0.y; sum[2] += f0.z; sum[3] += f0.w;
+        sum[4] += f1.x; sum[5] += f1.y; sum[6] += f1.z; sum[7] += f1.w;
+    }
+    uint4 out_u4;
+    __half2* o2 = reinterpret_cast<__half2*>(&out_u4);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        o2[j] = __floats2half2_rn(sum[2 * j], sum[2 * j + 1]);
+    }
+    *reinterpret_cast<uint4*>(out + base) = out_u4;
+}
+
 extern "C" int w8a16_linear_g128_launch(
-    const void* x, const void* W_q, const void* scales, void* out,
+    const void* x, const void* W_q, const void* scales, void* out, void* splitk_buf,
     int B, int N, int K, void* stream
 ) {
     cudaStream_t st = (cudaStream_t)stream;
@@ -1897,11 +2190,25 @@ extern "C" int w8a16_linear_g128_launch(
         w8a16_gemv_g128_kernel<<<grid, block, 0, st>>>(
             (const __half*)x, (const int8_t*)W_q, (const __half*)scales, (__half*)out, B, N, K
         );
+    } else if (splitk_buf != nullptr && N <= 2048 && K >= 1024) {
+        constexpr int SK = 4;
+        dim3 block(128);
+        dim3 grid((N + 63) / 64, (B + 31) / 32, SK);
+        w8a16_wmma_g128_kernel<SK><<<grid, block, 0, st>>>(
+            (const __half*)x, (const int8_t*)W_q, (const __half*)scales,
+            (__half*)out, (float*)splitk_buf, B, N, K
+        );
+        dim3 rblock(128);
+        dim3 rgrid((N / 8 + 127) / 128, B);
+        w8a16_splitk_reduce_kernel<SK><<<rgrid, rblock, 0, st>>>(
+            (const float*)splitk_buf, (__half*)out, B, N
+        );
     } else {
-        dim3 block(256);
-        dim3 grid((N + 63) / 64, (B + 31) / 32);
-        w8a16_wmma_g128_kernel<<<grid, block, 0, st>>>(
-            (const __half*)x, (const int8_t*)W_q, (const __half*)scales, (__half*)out, B, N, K
+        dim3 block(128);
+        dim3 grid((N + 63) / 64, (B + 31) / 32, 1);
+        w8a16_wmma_g128_kernel<1><<<grid, block, 0, st>>>(
+            (const __half*)x, (const int8_t*)W_q, (const __half*)scales,
+            (__half*)out, nullptr, B, N, K
         );
     }
     return (int)cudaGetLastError();

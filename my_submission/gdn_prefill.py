@@ -10,9 +10,9 @@ import torch
 CHUNK = 64
 
 
-def gdn_prefill_cuda(
-    qkv, a, b, A_log, dt_bias,
-    fused_prep_decay_fn, tri_inv_fn, fwd_h_fn, causal_decay_fn, cast_transpose_fn,
+def _gdn_prefill_core(
+    qkv, A_log, dt_bias,
+    prep_fn, tri_inv_fn, fwd_h_fn, causal_decay_fn, finish_fn,
 ):
     B, T, C_in = qkv.shape
     H = A_log.shape[0]
@@ -31,11 +31,7 @@ def gdn_prefill_cuda(
     gc_all = torch.empty((N, CHUNK), device=qkv.device, dtype=torch.float32)
     gc_last = torch.empty((BH, n_chunks), device=qkv.device, dtype=torch.float32)
 
-    fused_prep_decay_fn(
-        qkv, a, b, A_log, dt_bias,
-        q_h, k_h, qd, kd, kb, rhs, gc_all, gc_last,
-        B, T, T_pad, n_chunks, H, D,
-    )
+    prep_fn(q_h, k_h, qd, kd, kb, rhs, gc_all, gc_last, B, T, T_pad, n_chunks, H, D)
 
     k_t = k_h.view(N, CHUNK, D).transpose(-1, -2)
     A_raw = torch.bmm(kb.view(N, CHUNK, D), k_t)
@@ -57,6 +53,52 @@ def gdn_prefill_cuda(
     o_h = torch.bmm(qd.view(N, CHUNK, D), h_all)
     o_h.baddbmm_(attn, vn)
 
-    o_out = torch.empty((B, T, H, D), device=qkv.device, dtype=qkv.dtype)
-    cast_transpose_fn(o_h, o_out, B, T, T_pad, H, D)
-    return o_out, state_out
+    out = finish_fn(o_h, B, T, T_pad, H, D)
+    return out, state_out
+
+
+def gdn_prefill_cuda(
+    qkv, a, b, A_log, dt_bias,
+    fused_prep_decay_fn, tri_inv_fn, fwd_h_fn, causal_decay_fn, cast_transpose_fn,
+):
+    def prep_fn(q_h, k_h, qd, kd, kb, rhs, gc_all, gc_last, B, T, T_pad, n_chunks, H, D):
+        fused_prep_decay_fn(
+            qkv, a, b, A_log, dt_bias,
+            q_h, k_h, qd, kd, kb, rhs, gc_all, gc_last,
+            B, T, T_pad, n_chunks, H, D,
+        )
+
+    def finish_fn(o_h, B, T, T_pad, H, D):
+        o_out = torch.empty((B, T, H, D), device=qkv.device, dtype=qkv.dtype)
+        cast_transpose_fn(o_h, o_out, B, T, T_pad, H, D)
+        return o_out
+
+    return _gdn_prefill_core(
+        qkv, A_log, dt_bias,
+        prep_fn, tri_inv_fn, fwd_h_fn, causal_decay_fn, finish_fn,
+    )
+
+
+def gdn_prefill_qzba_fp16_cuda(
+    qkv, qzba, A_log, dt_bias, norm_w, C, Z_dim, H, eps,
+    fused_prep_decay_qzba_fn, tri_inv_fn, fwd_h_fn, causal_decay_fn, cast_norm_fn,
+):
+    qzba_stride = C + Z_dim + 2 * H
+    z_off, b_off, a_off = C, C + Z_dim, C + Z_dim + H
+
+    def prep_fn(q_h, k_h, qd, kd, kb, rhs, gc_all, gc_last, B, T, T_pad, n_chunks, H_, D):
+        fused_prep_decay_qzba_fn(
+            qkv, qzba, qzba_stride, b_off, a_off, A_log, dt_bias,
+            q_h, k_h, qd, kd, kb, rhs, gc_all, gc_last,
+            B, T, T_pad, n_chunks, H_, D,
+        )
+
+    def finish_fn(o_h, B, T, T_pad, H_, D):
+        y_out = torch.empty((B, T, Z_dim), device=qkv.device, dtype=torch.float16)
+        cast_norm_fn(o_h, qzba, norm_w, y_out, B, T, T_pad, H_, qzba_stride, z_off, eps)
+        return y_out
+
+    return _gdn_prefill_core(
+        qkv, A_log, dt_bias,
+        prep_fn, tri_inv_fn, fwd_h_fn, causal_decay_fn, finish_fn,
+    )
