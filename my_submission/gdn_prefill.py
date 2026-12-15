@@ -1,9 +1,9 @@
 """Chunkwise-parallel Gated DeltaNet prefill (T4 sm_75, pure CUDA + cuBLAS Tensor Cores):
 1. CUDA fused_prep_decay_64 -> q, k, qd, kd, kb, rhs=[vb, kbe] (fp16), gc_all, gc_last (fp32)
-2. cuBLAS fp16 bmm -> kb_kt_raw, qk_raw
-3. CUDA tri_inv_64 (fp16 sL, 2 blocks/SM) -> (I + L)^{-1}; cuBLAS fp16 bmm -> uw
-4. CUDA WMMA chunk_fwd_h_wmma -> h_all [N, D, D], v_new [N, C, D], final_state [B, H, D, D]
-5. CUDA causal_decay_fp16 + cuBLAS fp16 bmm/baddbmm_ + CUDA cast_transpose_o -> o [B, T, H, D] bf16
+2. CUDA fused_kkt_tri_inv_64 -> lower-tri kb@k^T + 16->32->64 WMMA tri-inverse (no A_raw HBM)
+3. cuBLAS fp16 bmm -> uw = (I + L)^{-1} rhs; CUDA WMMA chunk_fwd_h_wmma (V_BLOCK=64) -> h_all, vn, state
+4. CUDA fused_causal_qk_64 -> lower-tri q@k^T * causal_decay (no qk_raw HBM)
+5. cuBLAS fp16 bmm/baddbmm_ + CUDA epilogue -> o [B, T, H, D] bf16 (or fused gated RMSNorm fp16)
 """
 import torch
 
@@ -12,7 +12,7 @@ CHUNK = 64
 
 def _gdn_prefill_core(
     qkv, A_log, dt_bias,
-    prep_fn, tri_inv_fn, fwd_h_fn, causal_decay_fn, finish_fn,
+    prep_fn, fused_kkt_inv_fn, fwd_h_fn, fused_causal_qk_fn, finish_fn,
 ):
     B, T, C_in = qkv.shape
     H = A_log.shape[0]
@@ -33,12 +33,8 @@ def _gdn_prefill_core(
 
     prep_fn(q_h, k_h, qd, kd, kb, rhs, gc_all, gc_last, B, T, T_pad, n_chunks, H, D)
 
-    k_t = k_h.view(N, CHUNK, D).transpose(-1, -2)
-    A_raw = torch.bmm(kb.view(N, CHUNK, D), k_t)
-    qk_raw = torch.bmm(q_h.view(N, CHUNK, D), k_t)
-
     A_inv = torch.empty((N, CHUNK, CHUNK), device=qkv.device, dtype=torch.float16)
-    tri_inv_fn(A_raw, gc_all, A_inv, N)
+    fused_kkt_inv_fn(kb, k_h, gc_all, A_inv, N)
     uw = torch.bmm(A_inv, rhs)
 
     h_all = torch.empty((N, D, D), device=qkv.device, dtype=torch.float16)
@@ -47,8 +43,8 @@ def _gdn_prefill_core(
 
     fwd_h_fn(uw, kd, gc_last, h_all, vn, state_out, BH, T_pad, n_chunks)
 
-    attn = torch.empty_like(qk_raw)
-    causal_decay_fn(qk_raw, gc_all, attn, N)
+    attn = torch.empty((N, CHUNK, CHUNK), device=qkv.device, dtype=torch.float16)
+    fused_causal_qk_fn(q_h, k_h, gc_all, attn, N)
 
     o_h = torch.bmm(qd.view(N, CHUNK, D), h_all)
     o_h.baddbmm_(attn, vn)
@@ -59,7 +55,7 @@ def _gdn_prefill_core(
 
 def gdn_prefill_cuda(
     qkv, a, b, A_log, dt_bias,
-    fused_prep_decay_fn, tri_inv_fn, fwd_h_fn, causal_decay_fn, cast_transpose_fn,
+    fused_prep_decay_fn, fused_kkt_inv_fn, fwd_h_fn, fused_causal_qk_fn, cast_transpose_fn,
 ):
     def prep_fn(q_h, k_h, qd, kd, kb, rhs, gc_all, gc_last, B, T, T_pad, n_chunks, H, D):
         fused_prep_decay_fn(
@@ -75,13 +71,13 @@ def gdn_prefill_cuda(
 
     return _gdn_prefill_core(
         qkv, A_log, dt_bias,
-        prep_fn, tri_inv_fn, fwd_h_fn, causal_decay_fn, finish_fn,
+        prep_fn, fused_kkt_inv_fn, fwd_h_fn, fused_causal_qk_fn, finish_fn,
     )
 
 
 def gdn_prefill_qzba_fp16_cuda(
     qkv, qzba, A_log, dt_bias, norm_w, C, Z_dim, H, eps,
-    fused_prep_decay_qzba_fn, tri_inv_fn, fwd_h_fn, causal_decay_fn, cast_norm_fn,
+    fused_prep_decay_qzba_fn, fused_kkt_inv_fn, fwd_h_fn, fused_causal_qk_fn, cast_norm_fn,
 ):
     qzba_stride = C + Z_dim + 2 * H
     z_off, b_off, a_off = C, C + Z_dim, C + Z_dim + H
@@ -100,5 +96,5 @@ def gdn_prefill_qzba_fp16_cuda(
 
     return _gdn_prefill_core(
         qkv, A_log, dt_bias,
-        prep_fn, tri_inv_fn, fwd_h_fn, causal_decay_fn, finish_fn,
+        prep_fn, fused_kkt_inv_fn, fwd_h_fn, fused_causal_qk_fn, finish_fn,
     )

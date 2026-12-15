@@ -32,6 +32,8 @@ _lib.w8a16_linear_g128_launch.restype = ctypes.c_int
 _lib.fused_prep_decay_64_qzba_launch.restype = ctypes.c_int
 _lib.conv1d_prefill_qzba_fp16_launch.restype = ctypes.c_int
 _lib.cast_transpose_gated_rmsnorm_fp16_launch.restype = ctypes.c_int
+_lib.fused_kkt_tri_inv_64_launch.restype = ctypes.c_int
+_lib.fused_causal_qk_64_launch.restype = ctypes.c_int
 
 _SPLITK_BUFS = {}
 
@@ -80,6 +82,22 @@ def _tri_inv_64(A_raw, gc, A_inv, N):
     )
     if err:
         raise RuntimeError(f"tri_inv_64 CUDA error {err}")
+
+
+def _fused_kkt_tri_inv_64(kb, k_h, gc, A_inv, N):
+    err = _lib.fused_kkt_tri_inv_64_launch(
+        ptr(kb), ptr(k_h), ptr(gc), ptr(A_inv), ctypes.c_int(N), stream(),
+    )
+    if err:
+        raise RuntimeError(f"fused_kkt_tri_inv_64 CUDA error {err}")
+
+
+def _fused_causal_qk_64(q_h, k_h, gc_all, attn, N):
+    err = _lib.fused_causal_qk_64_launch(
+        ptr(q_h), ptr(k_h), ptr(gc_all), ptr(attn), ctypes.c_int(N), stream(),
+    )
+    if err:
+        raise RuntimeError(f"fused_causal_qk_64 CUDA error {err}")
 
 
 def _chunk_fwd_h_wmma(uw, kd, gc_last, h_all, vn, state_out, BH, T_pad, n_chunks):
@@ -148,7 +166,7 @@ def gdn_prefill(qkv, a, b, A_log, dt_bias):
     """qkv [B,T,C] bf16, a/b [B,T,H] bf16, A_log/dt_bias [H] fp32 -> (o [B,T,H,D] bf16, state [B,H,D,D] fp32)."""
     return gdn_prefill_cuda(
         qkv, a, b, A_log, dt_bias,
-        _fused_prep_decay_64, _tri_inv_64, _chunk_fwd_h_wmma, _causal_decay_fp16, _cast_transpose_o,
+        _fused_prep_decay_64, _fused_kkt_tri_inv_64, _chunk_fwd_h_wmma, _fused_causal_qk_64, _cast_transpose_o,
     )
 
 
@@ -247,8 +265,8 @@ class _FastOps:
     def gdn_prefill_qzba_fp16(qkv, qzba, A_log, dt_bias, norm_w, B, T, C, Z_dim, H, eps):
         return gdn_prefill_qzba_fp16_cuda(
             qkv, qzba, A_log, dt_bias, norm_w, C, Z_dim, H, eps,
-            _fused_prep_decay_64_qzba, _tri_inv_64, _chunk_fwd_h_wmma,
-            _causal_decay_fp16, _cast_transpose_gated_rmsnorm_fp16,
+            _fused_prep_decay_64_qzba, _fused_kkt_tri_inv_64, _chunk_fwd_h_wmma,
+            _fused_causal_qk_64, _cast_transpose_gated_rmsnorm_fp16,
         )
 
     @staticmethod
