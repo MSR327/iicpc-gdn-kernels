@@ -365,7 +365,7 @@ class FastBackbone:
 
         return (
             self.ops.w8a16_linear_g128(x[:, 0], self.embed_wq, self.embed_ws)
-            if use_w8_wide
+            if use_w8
             else F.linear(x[:, 0], self.embed_h)
         )
 
