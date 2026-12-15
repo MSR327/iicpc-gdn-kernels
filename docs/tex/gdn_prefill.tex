@@ -9,7 +9,7 @@
 \setlist[itemize]{leftmargin=1.3em, itemsep=1.5pt, topsep=2pt, parsep=0pt}
 \begin{document}
 
-{\large\textbf{Kernel 5: Chunkwise-Parallel GDN Prefill (\texttt{gdn\_prefill})}} \hfill \textbf{5.82$\times$ Geomean (T4 \texttt{sm\_75})}
+{\large\textbf{Kernel 5: Chunkwise-Parallel GDN Prefill (\texttt{gdn\_prefill})}} \hfill \textbf{7.38$\times$ Geomean (T4 \texttt{sm\_75})}
 \vspace{2pt}\hrule\vspace{5pt}
 
 \textbf{1. Algorithm \& Turing Hardware Constraints.}
@@ -17,15 +17,15 @@ Following the WY chunkwise-parallel formulation ($C=64$, $D=128$, $H=16$), each 
 
 \textbf{2. Final 5-Stage CUDA + cuBLAS Pipeline (\texttt{gdn\_prefill.py} + \texttt{kernels.cu}).}
 \begin{itemize}
-\item \textbf{Stage 1 — Fused Prep \& Decay (\texttt{fused\_prep\_decay\_64\_kernel}):} 128 threads/chunk compute $q,k$ L2-norms, $g,\beta$, and 64-step prefix cumsum $g_c$ via 2-warp \texttt{\_\_shfl\_up\_sync}, emitting FP16 $q,k,q_d,k_d,k_\beta$, and packed \texttt{rhs}$=[v_\beta, k_{\beta}e^{g_c}]$ ($[N,64,256]$) in one HBM pass without intermediate $v_h, g, \beta$ buffers.
+\item \textbf{Stage 1 — Fused Prep \& Decay (\texttt{fused\_prep\_decay\_64\_kernel}):} 128 threads/chunk compute $q,k$ L2-norms, $g,\beta$, and 64-step prefix cumsum $g_c$ via 2-warp \texttt{\_\_shfl\_up\_sync}, emitting FP16 $q,k,q_d,k_d,k_\beta$, and packed \texttt{rhs}$=[v_\beta, k_{\beta}e^{g_c}]$ ($[N,64,256]$) in one HBM pass without intermediate buffers.
 \item \textbf{Stage 2 — Inter-key Gram GEMMs:} Two cuBLAS FP16 batched GEMMs (\texttt{bmm}) compute $A_{\text{raw}} = k_\beta k^\top$ and $qk_{\text{raw}} = q k^\top$ at 65 TFLOPS without materializing a $64\times 64$ FP32 decay tensor.
-\item \textbf{Stage 3 — Block Triangular Inverse (\texttt{tri\_inv\_64\_kernel}):} Replaces \texttt{solve\_triangular}. Loads $A_{\text{raw}}$ into SMEM \texttt{sL} (\texttt{\_\_half}, keeping SMEM $\sim 27.8\text{ KB}$ for 2 blocks/SM) while multiplying $\exp(g_c[r]-g_c[c])$ on the fly, inverts four $16\times 16$ diagonal blocks in parallel across 4 warps, merges $(1,0)$ and $(3,2)$ off-diagonals, merges the $32\times 32$ lower-left quadrant in unused upper-right SMEM, and outputs FP16 $(I+L)^{-1}$; one cuBLAS \texttt{bmm} yields $u,w = (I+L)^{-1}\text{rhs}$.
-\item \textbf{Stage 4 — WMMA Inter-Chunk Recurrence (\texttt{chunk\_fwd\_h\_wmma\_kernel}):} Grid $(4, BH)$, 8 warps/block ($V_{\text{BLK}}=32$). Each warp holds 2 FP32 \texttt{wmma::accumulator<16,16,16>} fragments of $S[128,32]$ (16 regs/thread, zero spilling) and loops across chunks computing $v_{\text{new}} = u - wS$ and $S \leftarrow e^{g_{c,\text{last}}}S + k_d^\top v_{\text{new}}$ (\texttt{col\_major} Tensor-Core load avoids transposing $k_d$), storing $h_{\text{all}}[N,128,128]$ and $v_{\text{new}}$ in FP16.
+\item \textbf{Stage 3 — WMMA Block Triangular Inverse (\texttt{tri\_inv\_64\_kernel}):} Loads $A_{\text{raw}}$ in FP16 \texttt{sL} ($22.8\text{ KB}$ SMEM), inverts four $16\times 16$ diagonal blocks in parallel in FP32 registers, and executes Phase 2 ($(1,0),(3,2)$ off-diagonals) and Phase 3 ($32\times 32$ merge) on FP16 \texttt{wmma::mma\_sync} Tensor Cores ($0.46\text{ ms}$ on $1\times 4096$); cuBLAS \texttt{bmm} yields $u,w = (I+L)^{-1}\text{rhs}$.
+\item \textbf{Stage 4 — $V_{\text{BLK}}=64$ WMMA Inter-Chunk Recurrence (\texttt{chunk\_fwd\_h\_wmma\_kernel}):} Grid $(2, BH)$ ($V_{\text{BLK}}=64$, union SMEM $45\text{ KB}$) holds 4 FP32 \texttt{wmma::accumulator} tiles per warp across $S[128,64]$, halving $w$ and $k_d$ HBM reads vs $V_{\text{BLK}}=32$ ($1.03\text{ ms}$ on $1\times 4096$) while looping across chunks to emit $h_{\text{all}}$ and $v_{\text{new}}$ in FP16.
 \item \textbf{Stage 5 — Parallel Output:} \texttt{causal\_decay\_fp16\_kernel} masks $qk_{\text{raw}}$, cuBLAS \texttt{bmm(qd, h\_all).baddbmm\_(attn, vn)} forms $o$, and \texttt{cast\_transpose\_o\_kernel} writes contiguous \texttt{bf16} $[B,T,H,D]$.
 \end{itemize}
 
 \textbf{3. Verified Results (\texttt{evaluate.py} non-\texttt{--quick}, T4 \texttt{sm\_75}).}
-All 10 correctness cases pass ($\text{rel\_}L_2 \le 1.47\times 10^{-3}$ for $o$, $\le 5.8\times 10^{-4}$ for state).
+All 10 correctness cases pass ($\text{rel\_}L_2 \le 1.89\times 10^{-3}$ for $o$, $\le 5.44\times 10^{-4}$ for state).
 
 \vspace{1pt}
 \begin{center}\small
@@ -33,9 +33,9 @@ All 10 correctness cases pass ($\text{rel\_}L_2 \le 1.47\times 10^{-3}$ for $o$,
 \toprule
 Shape ($B\times T$) & Baseline (ms) & Submission (ms) & Speedup & Output Rel.\ $L_2$ \\
 \midrule
-$1\times 4096$  & 20.6640 &  3.6668 & 5.64$\times$ & $1.47\times 10^{-3}$ \\
-$4\times 2048$  & 37.2734 &  7.4486 & 5.00$\times$ & $1.45\times 10^{-3}$ \\
-$1\times 16384$ & 98.3365 & 14.0589 & 6.99$\times$ & $1.43\times 10^{-3}$ \\
+$1\times 4096$  &  25.8867 &  3.1671 & 8.17$\times$ & $1.89\times 10^{-3}$ \\
+$4\times 2048$  &  36.9911 &  6.6068 & 5.60$\times$ & $1.81\times 10^{-3}$ \\
+$1\times 16384$ & 108.6645 & 12.3622 & 8.79$\times$ & $1.82\times 10^{-3}$ \\
 \bottomrule
 \end{tabular}
 \end{center}

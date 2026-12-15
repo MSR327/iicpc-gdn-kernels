@@ -9,19 +9,18 @@
 \setlist[itemize]{leftmargin=1.3em, itemsep=1.5pt, topsep=2pt, parsep=0pt}
 \begin{document}
 
-{\large\textbf{End-to-End Inference Pipeline: \texttt{FastBackbone} (Qwen3.5-0.8B)}} \hfill \textbf{7.69$\times$ Geomean (T4 \texttt{sm\_75})}
+{\large\textbf{End-to-End Inference Pipeline: \texttt{FastBackbone} (Qwen3.5-0.8B)}} \hfill \textbf{8.69$\times$ Geomean (T4 \texttt{sm\_75})}
 \vspace{2pt}\hrule\vspace{5pt}
 
 \textbf{1. Motivation.}
-Slot profiling (\texttt{profile\_slots.py}) showed that optimizing the 5 slots alone caps end-to-end speedup at $\mathbf{1.10\times\text{--}1.24\times}$ because $80\text{--}90\%$ of wall time lies in projections, attention, norms, casts, and launch overhead. \texttt{FastBackbone} eliminates every off-slot bottleneck on Turing T4 while maintaining \textbf{0.9971} tie-aware top-1 agreement (limit $\ge 0.98$) and $6.64\times 10^{-4}$ KL divergence (limit $\le 10^{-2}$).
+Slot profiling (\texttt{profile\_slots.py}) showed that optimizing the 5 slots alone caps end-to-end speedup at $\mathbf{1.10\times\text{--}1.24\times}$ because $80\text{--}90\%$ of wall time lies in projections, attention, norms, casts, and launch overhead. \texttt{FastBackbone} eliminates every off-slot bottleneck on Turing T4 while maintaining \textbf{0.9942} tie-aware top-1 agreement (limit $\ge 0.98$) and $8.16\times 10^{-4}$ KL divergence (limit $\le 10^{-2}$).
 
 \textbf{2. Final Pipeline Optimizations (\texttt{backbone\_opt.py} + \texttt{kernels.cu}).}
 \begin{itemize}
-\item \textbf{FP16 Tensor-Core Compute + Fused Residual Stream:} T4 (\texttt{sm\_75}) lacks native \texttt{bf16} Tensor Cores. We pack concatenated weights (\texttt{qzba}, \texttt{qkv}, \texttt{gate\_up}) in FP16 to hit 65 TFLOPS Tensor Cores, drop duplicate \texttt{bf16} embeddings (saving $508\text{ MB}$), keep activations/KV cache in FP16, and fuse residual add + zero-centered RMSNorm (\texttt{add\_rmsnorm\_zc\_fp16}), MLP gating (\texttt{swiglu\_fp16}), and prefill split (\texttt{split\_qzba\_prefill}).
-\item \textbf{Zero-Copy Strided GDN Decode Chain:} During decode, \texttt{gdn\_decode\_step\_fp16\_launch} reads $qkv, z, b, a$ directly from the contiguous $[B,8224]$ \texttt{qzba} output without \texttt{.split().contiguous()} copies or \texttt{bf16}$\leftrightarrow$\texttt{fp16} roundtrips.
-\item \textbf{Split-K GQA Flash-Decoding + Fused RoPE/Cache:} \texttt{attn\_prep\_rope\_cache\_fp16} fuses Q/K norm, partial RoPE ($d=64$ via warp shuffle), and KV-cache append at \texttt{pos}. \texttt{gqa\_flash\_decode} shares KV heads across 4 Q-heads, splits $0..\texttt{pos}$ across $8$--$16$ warps (never scanning padded \texttt{max\_len} or masks), and fuses split reduction with $\sigma(\text{gate})$, cutting decode attention from $3.15\text{ ms}$ to $0.25\text{ ms}$ at $B=1$.
-\item \textbf{CUDA Graphs \& OOM-Safe Caching:} Bounded LRU graph cache ($\le 2$ entries, $\le 1.5\text{ GB}$ budget) captures all decode ops per $(B,\text{max\_len})$ while reusing prefill's KV/state buffers directly (stashing conv/SSM briefly to CPU during capture). Large prefill inputs ($B\cdot T > 32768$) chunk across batch and MLP tokens ($B=64, T=4096$ stress peak $12.1\text{ GB} < 14.6\text{ GB}$).
-\item \textbf{Group-128 W8A16 Quantized GEMV ($B \le 4$):} Small-batch decode is HBM-weight-bound ($89\%$ of $B=1$ time). For $B\le 4$, \texttt{w8a16\_gemv\_g128} uses symmetric \texttt{int8} weights with FP16 per-128-element scales ($2.89\times$ LM head speedup: $3.13\!\to\!1.08\text{ ms}$); prefill and $B>4$ stay in FP16 cuBLAS Tensor Cores.
+\item \textbf{Zero-Copy Prefill \& Residual Fusion:} Pack concatenated weights (\texttt{qzba, qkv, gate\_up}) in FP16 to hit T4's 65 TFLOPS Tensor Cores and drop duplicate \texttt{bf16} embeddings ($508\text{ MB}$ saved). In prefill, \texttt{conv1d\_prefill\_qzba\_fp16}, \texttt{fused\_prep\_decay\_64\_qzba}, and \texttt{cast\_transpose\_gated\_rmsnorm\_fp16} read $qkv,z,b,a$ directly from the $[B,T,8224]$ \texttt{qzba} output and emit FP16 $y$, eliminating \texttt{split\_qzba\_prefill}, intermediate state/output buffers, and \texttt{y.half()} casts.
+\item \textbf{Zero-Copy Strided GDN Decode \& Flash GQA:} During decode, \texttt{gdn\_decode\_step\_fp16} reads directly from \texttt{qzba} $[B,8224]$ without copies, while \texttt{gqa\_flash\_decode} fuses Q/K norm + partial RoPE + cache append and scans only $0..\texttt{pos}$ across $8$--$16$ warps with fused $\sigma(\text{gate})$ reduction.
+\item \textbf{CUDA Graphs \& OOM-Safe Caching:} Bounded LRU graph cache ($\le 2$ entries, $\le 1.5\text{ GB}$) captures all decode steps per $(B,\text{max\_len})$ while reusing prefill KV/state caches directly. Large prefills ($B\cdot T > 32768$) chunk across batch/MLP tokens ($B=64,T=4096$ peak $11.35\text{ GB} < 14.6\text{ GB}$).
+\item \textbf{Selective W8A16 Quantization ($B\le 4$ GEMV + $B\le 32$ Wide-N WMMA):} Symmetric \texttt{int8} ($g=128$, FP16 scales) cuts $B\le 4$ LM head from $3.09\text{ ms}$ to $1.07\text{ ms}$ (\texttt{w8a16\_gemv\_g128}). At $4 < B \le 32$, a 4-warp $32\times 64$ \texttt{w8a16\_wmma\_g128} kernel with \texttt{\_\_byte\_perm} register dequantization runs on wide projections ($N\ge 7000$: \texttt{qzba, gate\_up, lm\_head}), cutting \texttt{decode\_b32} to $13.93\text{ ms}$ while keeping narrow layers on FP16 cuBLAS.
 \end{itemize}
 
 \textbf{3. Verified End-to-End Results (\texttt{evaluate.py} non-\texttt{--quick}, T4 \texttt{sm\_75}).}
@@ -31,12 +30,12 @@ Slot profiling (\texttt{profile\_slots.py}) showed that optimizing the 5 slots a
 \toprule
 Scenario & Baseline (ms) & Submission (ms) & Speedup & Unit \\
 \midrule
-\texttt{prefill\_b1\_t4096}  & 2713.09 & 376.07 &  7.22$\times$ & ms / prefill \\
-\texttt{prefill\_b8\_t512}   & 2287.94 & 308.72 &  7.42$\times$ & ms / prefill \\
-\texttt{decode\_b1\_ctx512}  &   42.49 &   4.03 & 10.51$\times$ & ms / decode step \\
-\texttt{decode\_b32\_ctx256} &   97.21 &  15.62 &  6.22$\times$ & ms / decode step \\
+\texttt{prefill\_b1\_t4096}  & 2676.79 & 333.80 &  7.99$\times$ & ms / prefill \\
+\texttt{prefill\_b8\_t512}   & 2281.73 & 273.97 &  8.36$\times$ & ms / prefill \\
+\texttt{decode\_b1\_ctx512}  &   49.74 &   4.05 & 12.26$\times$ & ms / decode step \\
+\texttt{decode\_b32\_ctx256} &   97.01 &  13.93 &  6.96$\times$ & ms / decode step \\
 \midrule
-\textbf{Geometric Mean} & --- & --- & \textbf{7.69$\times$} & \textbf{top-1: 0.9971 (5/1712 mism.), KL: $6.64\times 10^{-4}$} \\
+\textbf{Geometric Mean} & --- & --- & \textbf{8.69$\times$} & \textbf{top-1: 0.9942 (10/1712 mism.), KL: $8.16\times 10^{-4}$} \\
 \bottomrule
 \end{tabular}
 \end{center}

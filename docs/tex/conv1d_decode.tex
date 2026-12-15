@@ -9,7 +9,7 @@
 \setlist[itemize]{leftmargin=1.3em, itemsep=1.5pt, topsep=2pt, parsep=0pt}
 \begin{document}
 
-{\large\textbf{Kernel 2: Single-Step Causal Conv1D Decode (\texttt{conv1d\_decode})}} \hfill \textbf{6.52$\times$ Geomean (T4 \texttt{sm\_75})}
+{\large\textbf{Kernel 2: Single-Step Causal Conv1D Decode (\texttt{conv1d\_decode})}} \hfill \textbf{6.49$\times$ Geomean (T4 \texttt{sm\_75})}
 \vspace{2pt}\hrule\vspace{5pt}
 
 \textbf{1. Problem \& Latency Bottleneck.}
@@ -24,7 +24,7 @@ During autoregressive decoding, \texttt{conv1d\_decode} shifts the 4-tap history
 \end{itemize}
 
 \textbf{3. Verified Results (\texttt{evaluate.py} non-\texttt{--quick}, T4 \texttt{sm\_75}).}
-At $B=1$, latency reaches the CUDA launch-floor ($4.8\,\mu\text{s}$); at $B=256$ ($31.5\text{ MB}$ total state+I/O traffic), $0.1332\text{ ms}$ corresponds to $236\text{ GB/s}$ ($\sim 74\%$ of T4's theoretical DRAM bandwidth). All 11 correctness cases pass with $0.0$ relative $L_2$ error.
+At $B=1$, latency reaches the CUDA launch-floor ($4.9\,\mu\text{s}$); at $B=256$ ($31.5\text{ MB}$ total state+I/O traffic), $0.1332\text{ ms}$ corresponds to $236\text{ GB/s}$ ($\sim 74\%$ of T4's theoretical DRAM bandwidth). All 11 correctness cases pass with $0.0$ relative $L_2$ error.
 
 \vspace{4pt}
 \begin{center}\small
@@ -32,9 +32,9 @@ At $B=1$, latency reaches the CUDA launch-floor ($4.8\,\mu\text{s}$); at $B=256$
 \toprule
 Batch $B$ & Baseline (ms) & Submission (ms) & Speedup & Rel.\ $L_2$ \\
 \midrule
-1   & 0.0266 & 0.0048 & 5.55$\times$ & 0.0 \\
-32  & 0.1234 & 0.0205 & 6.02$\times$ & 0.0 \\
-256 & 1.1060 & 0.1332 & 8.31$\times$ & 0.0 \\
+1   & 0.0267 & 0.0049 & 5.44$\times$ & 0.0 \\
+32  & 0.1241 & 0.0205 & 6.06$\times$ & 0.0 \\
+256 & 1.1059 & 0.1332 & 8.30$\times$ & 0.0 \\
 \bottomrule
 \end{tabular}
 \end{center}
