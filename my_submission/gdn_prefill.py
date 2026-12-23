@@ -23,25 +23,24 @@ def _gdn_prefill_core(
     N = BH * n_chunks
 
     q_h = torch.empty((B, H, T_pad, D), device=qkv.device, dtype=torch.float16)
-    k_h = torch.empty((B, H, T_pad, D), device=qkv.device, dtype=torch.float16)
+    k_h = torch.empty_like(q_h)
     qd = torch.empty_like(q_h)
-    kd = torch.empty_like(k_h)
-    kb = torch.empty_like(k_h)
     rhs = torch.empty((N, CHUNK, 2 * D), device=qkv.device, dtype=torch.float16)
+    beta_all = torch.empty((N, CHUNK), device=qkv.device, dtype=torch.float32)
     gc_all = torch.empty((N, CHUNK), device=qkv.device, dtype=torch.float32)
     gc_last = torch.empty((BH, n_chunks), device=qkv.device, dtype=torch.float32)
 
-    prep_fn(q_h, k_h, qd, kd, kb, rhs, gc_all, gc_last, B, T, T_pad, n_chunks, H, D)
+    prep_fn(q_h, k_h, qd, rhs, beta_all, gc_all, gc_last, B, T, T_pad, n_chunks, H, D)
 
     A_inv = torch.empty((N, CHUNK, CHUNK), device=qkv.device, dtype=torch.float16)
-    fused_kkt_inv_fn(kb, k_h, gc_all, A_inv, N)
+    fused_kkt_inv_fn(k_h, beta_all, gc_all, A_inv, N)
     uw = torch.bmm(A_inv, rhs)
 
     h_all = torch.empty((N, D, D), device=qkv.device, dtype=torch.float16)
     vn = torch.empty((N, CHUNK, D), device=qkv.device, dtype=torch.float16)
     state_out = torch.empty((B, H, D, D), device=qkv.device, dtype=torch.float32)
 
-    fwd_h_fn(uw, kd, gc_last, h_all, vn, state_out, BH, T_pad, n_chunks)
+    fwd_h_fn(uw, k_h, gc_all, gc_last, h_all, vn, state_out, BH, T_pad, n_chunks)
 
     attn = torch.empty((N, CHUNK, CHUNK), device=qkv.device, dtype=torch.float16)
     fused_causal_qk_fn(q_h, k_h, gc_all, attn, N)
@@ -57,10 +56,10 @@ def gdn_prefill_cuda(
     qkv, a, b, A_log, dt_bias,
     fused_prep_decay_fn, fused_kkt_inv_fn, fwd_h_fn, fused_causal_qk_fn, cast_transpose_fn,
 ):
-    def prep_fn(q_h, k_h, qd, kd, kb, rhs, gc_all, gc_last, B, T, T_pad, n_chunks, H, D):
+    def prep_fn(q_h, k_h, qd, rhs, beta_all, gc_all, gc_last, B, T, T_pad, n_chunks, H, D):
         fused_prep_decay_fn(
             qkv, a, b, A_log, dt_bias,
-            q_h, k_h, qd, kd, kb, rhs, gc_all, gc_last,
+            q_h, k_h, qd, rhs, beta_all, gc_all, gc_last,
             B, T, T_pad, n_chunks, H, D,
         )
 
@@ -82,10 +81,10 @@ def gdn_prefill_qzba_fp16_cuda(
     qzba_stride = C + Z_dim + 2 * H
     z_off, b_off, a_off = C, C + Z_dim, C + Z_dim + H
 
-    def prep_fn(q_h, k_h, qd, kd, kb, rhs, gc_all, gc_last, B, T, T_pad, n_chunks, H_, D):
+    def prep_fn(q_h, k_h, qd, rhs, beta_all, gc_all, gc_last, B, T, T_pad, n_chunks, H_, D):
         fused_prep_decay_qzba_fn(
             qkv, qzba, qzba_stride, b_off, a_off, A_log, dt_bias,
-            q_h, k_h, qd, kd, kb, rhs, gc_all, gc_last,
+            q_h, k_h, qd, rhs, beta_all, gc_all, gc_last,
             B, T, T_pad, n_chunks, H_, D,
         )
 

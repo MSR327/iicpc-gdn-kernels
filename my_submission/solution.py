@@ -84,9 +84,9 @@ def _tri_inv_64(A_raw, gc, A_inv, N):
         raise RuntimeError(f"tri_inv_64 CUDA error {err}")
 
 
-def _fused_kkt_tri_inv_64(kb, k_h, gc, A_inv, N):
+def _fused_kkt_tri_inv_64(k_h, beta_all, gc, A_inv, N):
     err = _lib.fused_kkt_tri_inv_64_launch(
-        ptr(kb), ptr(k_h), ptr(gc), ptr(A_inv), ctypes.c_int(N), stream(),
+        ptr(k_h), ptr(beta_all), ptr(gc), ptr(A_inv), ctypes.c_int(N), stream(),
     )
     if err:
         raise RuntimeError(f"fused_kkt_tri_inv_64 CUDA error {err}")
@@ -100,19 +100,19 @@ def _fused_causal_qk_64(q_h, k_h, gc_all, attn, N):
         raise RuntimeError(f"fused_causal_qk_64 CUDA error {err}")
 
 
-def _chunk_fwd_h_wmma(uw, kd, gc_last, h_all, vn, state_out, BH, T_pad, n_chunks):
+def _chunk_fwd_h_wmma(uw, k_h, gc_all, gc_last, h_all, vn, state_out, BH, T_pad, n_chunks):
     err = _lib.chunk_fwd_h_wmma_launch(
-        ptr(uw), ptr(kd), ptr(gc_last), ptr(h_all), ptr(vn), ptr(state_out),
+        ptr(uw), ptr(k_h), ptr(gc_all), ptr(gc_last), ptr(h_all), ptr(vn), ptr(state_out),
         ctypes.c_int(BH), ctypes.c_int(T_pad), ctypes.c_int(n_chunks), stream(),
     )
     if err:
         raise RuntimeError(f"chunk_fwd_h_wmma CUDA error {err}")
 
 
-def _fused_prep_decay_64(qkv, a, b, A_log, dt_bias, q_h, k_h, qd, kd, kb, rhs, gc_all, gc_last, B, T, T_pad, n_chunks, H, D):
+def _fused_prep_decay_64(qkv, a, b, A_log, dt_bias, q_h, k_h, qd, rhs, beta_all, gc_all, gc_last, B, T, T_pad, n_chunks, H, D):
     err = _lib.fused_prep_decay_64_launch(
         ptr(qkv), ptr(a), ptr(b), ptr(A_log), ptr(dt_bias),
-        ptr(q_h), ptr(k_h), ptr(qd), ptr(kd), ptr(kb), ptr(rhs), ptr(gc_all), ptr(gc_last),
+        ptr(q_h), ptr(k_h), ptr(qd), ptr(rhs), ptr(beta_all), ptr(gc_all), ptr(gc_last),
         ctypes.c_int(B), ctypes.c_int(T), ctypes.c_int(T_pad),
         ctypes.c_int(n_chunks), ctypes.c_int(H), ctypes.c_int(D), stream(),
     )
@@ -130,12 +130,12 @@ def _causal_decay_fp16(qk_raw, gc_all, attn, N):
 
 def _fused_prep_decay_64_qzba(
     qkv, qzba, qzba_stride, b_off, a_off, A_log, dt_bias,
-    q_h, k_h, qd, kd, kb, rhs, gc_all, gc_last, B, T, T_pad, n_chunks, H, D,
+    q_h, k_h, qd, rhs, beta_all, gc_all, gc_last, B, T, T_pad, n_chunks, H, D,
 ):
     err = _lib.fused_prep_decay_64_qzba_launch(
         ptr(qkv), ptr(qzba), ctypes.c_int(qzba_stride), ctypes.c_int(b_off), ctypes.c_int(a_off),
         ptr(A_log), ptr(dt_bias),
-        ptr(q_h), ptr(k_h), ptr(qd), ptr(kd), ptr(kb), ptr(rhs), ptr(gc_all), ptr(gc_last),
+        ptr(q_h), ptr(k_h), ptr(qd), ptr(rhs), ptr(beta_all), ptr(gc_all), ptr(gc_last),
         ctypes.c_int(B), ctypes.c_int(T), ctypes.c_int(T_pad),
         ctypes.c_int(n_chunks), ctypes.c_int(H), ctypes.c_int(D), stream(),
     )

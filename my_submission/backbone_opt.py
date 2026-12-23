@@ -235,9 +235,18 @@ class FastBackbone:
         else:
             est_bytes = self._estimate_cache_bytes(B, max_len)
             self._evict_graphs_until(est_bytes)
+            if max_len > self.cos_table_h.shape[0]:
+                inv_freq = 1.0 / (
+                    d.rope_theta
+                    ** (torch.arange(0, d.rotary_dim, 2, dtype=torch.float, device=self.device) / d.rotary_dim)
+                )
+                pos = torch.arange(max_len, device=self.device, dtype=torch.float)
+                emb = torch.cat((pos[:, None] * inv_freq[None], pos[:, None] * inv_freq[None]), dim=-1)
+                self.cos_table_h = emb.cos().half().contiguous()
+                self.sin_table_h = emb.sin().half().contiguous()
             for i in d.attn_layers:
-                self.k_cache[i] = torch.zeros(B, d.n_kv_heads, max_len, d.head_dim, device=self.device, dtype=torch.float16)
-                self.v_cache[i] = torch.zeros_like(self.k_cache[i])
+                self.k_cache[i] = torch.empty(B, d.n_kv_heads, max_len, d.head_dim, device=self.device, dtype=torch.float16)
+                self.v_cache[i] = torch.empty_like(self.k_cache[i])
             self._need_cache_sync = True
 
         cos = self.cos_table_h[:T]
@@ -389,7 +398,7 @@ class FastBackbone:
             static_k = dict(self.k_cache)
             static_v = dict(self.v_cache)
 
-            n_splits = 16 if B <= 4 else 8
+            n_splits = 32 if B <= 4 else 8
             ws = {
                 "n_splits": n_splits,
                 "q1": torch.empty((B, d.conv_dim), device=self.device, dtype=torch.bfloat16),

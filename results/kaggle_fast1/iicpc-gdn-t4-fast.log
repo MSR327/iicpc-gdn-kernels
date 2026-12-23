@@ -1,0 +1,48 @@
+[{"stream_name":"stdout","time":1.080937528,"data":"\n"}
+,{"stream_name":"stdout","time":1.0809851639999999,"data":"\u003e\u003e\u003e RUN: nvidia-smi\n"}
+,{"stream_name":"stdout","time":1.118839623,"data":"Mon Dec 14 14:04:18 2026       \n"}
+,{"stream_name":"stdout","time":1.118864875,"data":"+-----------------------------------------------------------------------------------------+\n"}
+,{"stream_name":"stdout","time":1.118870544,"data":"| NVIDIA-SMI 580.178.04             Driver Version: 580.178.04     CUDA Version: 13.0     |\n"}
+,{"stream_name":"stdout","time":1.11887555,"data":"+-----------------------------------------+------------------------+----------------------+\n"}
+,{"stream_name":"stdout","time":1.1188806040000001,"data":"| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |\n"}
+,{"stream_name":"stdout","time":1.118884963,"data":"| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |\n"}
+,{"stream_name":"stdout","time":1.11888958,"data":"|                                         |                        |               MIG M. |\n"}
+,{"stream_name":"stdout","time":1.118894612,"data":"|=========================================+========================+======================|\n"}
+,{"stream_name":"stdout","time":1.172429239,"data":"|   0  Tesla T4                       Off |   00000000:00:04.0 Off |                    0 |\n"}
+,{"stream_name":"stdout","time":1.172452871,"data":"| N/A   57C    P8             10W /   70W |       0MiB /  15360MiB |      0%      Default |\n"}
+,{"stream_name":"stdout","time":1.17245772,"data":"|                                         |                        |                  N/A |\n"}
+,{"stream_name":"stdout","time":1.17246289,"data":"+-----------------------------------------+------------------------+----------------------+\n"}
+,{"stream_name":"stdout","time":1.172468016,"data":"|   1  Tesla T4                       Off |   00000000:00:05.0 Off |                    0 |\n"}
+,{"stream_name":"stdout","time":1.172473107,"data":"| N/A   51C    P8             11W /   70W |       0MiB /  15360MiB |      0%      Default |\n"}
+,{"stream_name":"stdout","time":1.172478184,"data":"|                                         |                        |                  N/A |\n"}
+,{"stream_name":"stdout","time":1.172483264,"data":"+-----------------------------------------+------------------------+----------------------+\n"}
+,{"stream_name":"stdout","time":1.173208793,"data":"\n"}
+,{"stream_name":"stdout","time":1.173223729,"data":"+-----------------------------------------------------------------------------------------+\n"}
+,{"stream_name":"stdout","time":1.173227937,"data":"| Processes:                                                                              |\n"}
+,{"stream_name":"stdout","time":1.173233103,"data":"|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |\n"}
+,{"stream_name":"stdout","time":1.173238166,"data":"|        ID   ID                                                               Usage      |\n"}
+,{"stream_name":"stdout","time":1.173243305,"data":"|=========================================================================================|\n"}
+,{"stream_name":"stdout","time":1.174820393,"data":"|  No running processes found                                                             |\n"}
+,{"stream_name":"stdout","time":1.17483529,"data":"+-----------------------------------------------------------------------------------------+\n"}
+,{"stream_name":"stdout","time":9.960194705,"data":"PyTorch: 2.11.0+cu130, CUDA: 13.0, Device: Tesla T4\n"}
+,{"stream_name":"stdout","time":9.960231001,"data":"Found dataset at: /kaggle/input/datasets/srishnth/iicpc-gdn-kernels-code\n"}
+,{"stream_name":"stdout","time":11.460480773,"data":"\n"}
+,{"stream_name":"stdout","time":11.460509421,"data":"\u003e\u003e\u003e RUN: /usr/bin/python3 -m pip install -q safetensors huggingface_hub\n"}
+,{"stream_name":"stderr","time":15.572293294,"data":"\rFetching 13 files:   0%|          | 0/13 [00:00\u003c?, ?it/s]Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.\n"}
+,{"stream_name":"stderr","time":26.839379499,"data":"\rFetching 13 files:   8%|▊         | 1/13 [00:00\u003c00:01,  8.08it/s]\rFetching 13 files:  54%|█████▍    | 7/13 [00:00\u003c00:00, 32.35it/s]\rFetching 13 files:  85%|████████▍ | 11/13 [00:00\u003c00:00, 27.75it/s]\rFetching 13 files: 100%|██████████| 13/13 [00:11\u003c00:00,  1.14it/s]\n"}
+,{"stream_name":"stdout","time":26.83955158,"data":"Model cached at: /root/.cache/huggingface/hub/models--Qwen--Qwen3.5-0.8B/snapshots/2fc06364715b967f1860aea9cf38778875588b17\n"}
+,{"stream_name":"stderr","time":32.52339573,"data":"Traceback (most recent call last):\n"}
+,{"stream_name":"stderr","time":32.523749618,"data":"  File \"/kaggle/src/script.py\", line 155, in \u003cmodule\u003e\n"}
+,{"stream_name":"stderr","time":32.523762724,"data":"    main()\n"}
+,{"stream_name":"stderr","time":32.523767256,"data":"    ~~~~^^\n"}
+,{"stream_name":"stderr","time":32.523771375,"data":"  File \"/kaggle/src/script.py\", line 74, in main\n"}
+,{"stream_name":"stderr","time":32.523776308,"data":"    b0 = batches[0]\n"}
+,{"stream_name":"stderr","time":32.52378032,"data":"         ~~~~~~~^^^\n"}
+,{"stream_name":"stderr","time":32.523784652,"data":"KeyError: 0\n"}
+,{"stream_name":"stderr","time":37.657225906,"data":"/usr/local/lib/python3.13/dist-packages/mistune.py:435: SyntaxWarning: invalid escape sequence '\\|'\n"}
+,{"stream_name":"stderr","time":37.65726565,"data":"  cells[i][c] = re.sub('\\\\\\\\\\|', '|', cell)\n"}
+,{"stream_name":"stderr","time":37.915545898,"data":"/usr/local/lib/python3.13/dist-packages/nbconvert/filters/filter_links.py:36: SyntaxWarning: invalid escape sequence '\\_'\n"}
+,{"stream_name":"stderr","time":37.91557071,"data":"  text = re.sub(r'_', '\\_', text) # Escape underscores in display text\n"}
+,{"stream_name":"stderr","time":38.701612986,"data":"[NbConvertApp] Converting notebook __script__.ipynb to html\n"}
+,{"stream_name":"stderr","time":39.74563058,"data":"[NbConvertApp] Writing 318363 bytes to __results__.html\n"}
+]
