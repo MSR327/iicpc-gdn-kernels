@@ -9,34 +9,23 @@
 \setlist[itemize]{leftmargin=1.3em, itemsep=1.5pt, topsep=2pt, parsep=0pt}
 \begin{document}
 
-{\large\textbf{End-to-End Inference Pipeline: \texttt{FastBackbone} (Qwen3.5-0.8B)}} \hfill \textbf{8.18$\times$ Geomean (T4 \texttt{sm\_75})}
+{\large\textbf{End-to-end backbone: \texttt{FastBackbone} (Qwen3.5-0.8B)}} \hfill \textbf{NVIDIA L4 (\texttt{sm\_89})}
 \vspace{2pt}\hrule\vspace{5pt}
 
-\textbf{1. Motivation.}
-Slot profiling (\texttt{profile\_slots.py}) showed that optimizing the 5 slots alone caps end-to-end speedup at $\mathbf{1.10\times\text{--}1.24\times}$ because $80\text{--}90\%$ of wall time lies in projections, attention, norms, casts, and launch overhead. \texttt{FastBackbone} eliminates every off-slot bottleneck on Turing T4 while maintaining \textbf{0.9965} tie-aware top-1 agreement (limit $\ge 0.98$, 6/1712 mismatches) and $7.56\times 10^{-4}$ KL divergence (limit $\le 10^{-2}$).
+\textbf{1. What limits the baseline.} The five kernel slots are a small part of runtime; projections, attention, norms, casts and per-op launch overhead dominate, so the whole model is replaced.
 
-\textbf{2. Final Pipeline Optimizations (\texttt{backbone\_opt.py} + \texttt{kernels.cu} + \texttt{attn.cu} + \texttt{w8a16.cu}).}
+\textbf{2. Design} (\texttt{backbone\_opt.py}, \texttt{gdn\_prefill.py}, \texttt{kernels.cu}).
 \begin{itemize}
-\item \textbf{Zero-Copy Prefill \& Residual Fusion:} Pack concatenated weights (\texttt{qzba, qkv, gate\_up}) in FP16 to hit T4's 65 TFLOPS Tensor Cores and drop duplicate \texttt{bf16} embeddings ($508\text{ MB}$ saved). In prefill, \texttt{conv1d\_prefill\_qzba\_fp16}, \texttt{fused\_prep\_decay\_64\_qzba}, and \texttt{cast\_transpose\_gated\_rmsnorm\_fp16} read $qkv,z,b,a$ directly from the $[B,T,8224]$ \texttt{qzba} output and emit FP16 $y$, eliminating \texttt{split\_qzba\_prefill}, intermediate state/output buffers, and \texttt{y.half()} casts.
-\item \textbf{Zero-Copy Strided GDN Decode \& Flash GQA:} During decode, \texttt{gdn\_decode\_step\_fp16} reads directly from \texttt{qzba} $[B,8224]$ without copies, while \texttt{gqa\_flash\_decode} fuses Q/K norm + partial RoPE + cache append and scans only $0..\texttt{pos}$ across $8$--$16$ warps with fused $\sigma(\text{gate})$ reduction.
-\item \textbf{CUDA Graphs \& OOM-Safe Caching:} Bounded LRU graph cache ($\le 2$ entries, $\le 1.5\text{ GB}$) captures all decode steps per $(B,\text{max\_len})$ while reusing prefill KV/state caches directly. Large prefills ($B\cdot T > 32768$) chunk across batch/MLP tokens ($B=64,T=4096$ stress peak $11,252\text{ MB} < 14.6\text{ GB}$).
-\item \textbf{Precision-Gated Selective W8A16 ($g=128$):} Symmetric \texttt{int8} ($g=128$, FP16 scales) cuts $B\le 4$ GEMV bandwidth across projections and \texttt{lm\_head} ($3.09\text{ ms}\to 1.07\text{ ms}$). At $4 < B \le 32$, our 4-warp $32\times 64$ \texttt{w8a16\_wmma\_g128} kernel accelerates wide hidden projections ($N\ge 7000$: \texttt{qzba, gate\_up}) while keeping \texttt{lm\_head} in FP16 for $B>4$ (raising dev top-1 $0.9942\to 0.9965$; rollout $B=32\times(256+64)$ reaches $0.99854$).
+\item \textbf{Packed \texttt{fp16} projections.} Weights are concatenated (\texttt{qzba}, \texttt{qkv}, \texttt{gate\_up}) so each layer runs fewer, larger Tensor-Core GEMMs. The kernels read $z,b,a$ in place from the packed output, and the residual stream stays \texttt{fp16}.
+\item \textbf{Fused elementwise work.} Residual add with RMSNorm, SwiGLU, and the gated RMSNorm with its casts are single kernels.
+\item \textbf{Attention decode} (\texttt{gqa\_flash\_decode}): norm, rotary embedding and cache append, then a split-$K$ scan of positions $0..\mathrm{pos}$ only, with 4 warps per block loading $K$ and $V$ together (32 splits for $B\le4$, else 8).
+\item \textbf{CUDA graphs} replay each decode step; a small LRU cache (at most 2 graphs, 1.5\,GB) is keyed by batch size and \texttt{max\_len}.
+\item \textbf{Selective W8A16} (symmetric \texttt{int8}, groups of 128, \texttt{fp16} scales): GEMV kernel for all projections including the LM head at $B\le4$; a WMMA kernel for the widest projections (\texttt{qzba}, \texttt{gate\_up}) at $4<B\le32$. Everything else is \texttt{fp16}.
+\item \textbf{Memory.} Large prefills are chunked.
 \end{itemize}
 
-\textbf{3. Verified End-to-End Results (\texttt{evaluate.py} non-\texttt{--quick}, Clean Checkout, T4 \texttt{sm\_75}).}
-\vspace{1pt}
-\begin{center}\small
-\begin{tabular}{lrrrr}
-\toprule
-Scenario & Baseline (ms) & Submission (ms) & Speedup & Unit \\
-\midrule
-\texttt{prefill\_b1\_t4096}  & 2548.44 & 329.38 &  7.86$\times$ & ms / prefill \\
-\texttt{prefill\_b8\_t512}   & 2393.60 & 307.17 &  7.81$\times$ & ms / prefill \\
-\texttt{decode\_b1\_ctx512}  &   44.07 &   4.06 & 10.82$\times$ & ms / decode step \\
-\texttt{decode\_b32\_ctx256} &   99.34 &  14.75 &  6.74$\times$ & ms / decode step \\
-\midrule
-\textbf{Geometric Mean} & --- & --- & \textbf{8.18$\times$} & \textbf{top-1: 0.9965 (6/1712 mism.), KL: $7.56\times 10^{-4}$} \\
-\bottomrule
-\end{tabular}
-\end{center}
+\textbf{Measured speedups (official \texttt{evaluate.py}, L4).} L4-PENDING.
+
+\textbf{Credit.} Dense GEMMs are cuBLAS via PyTorch; norm and rotary helpers come from the organisers' \texttt{gdnbench}. Remaining code is our own.
+
 \end{document}

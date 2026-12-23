@@ -9,33 +9,21 @@
 \setlist[itemize]{leftmargin=1.3em, itemsep=1.5pt, topsep=2pt, parsep=0pt}
 \begin{document}
 
-{\large\textbf{Kernel 5: Chunkwise-Parallel GDN Prefill (\texttt{gdn\_prefill})}} \hfill \textbf{7.36$\times$ Geomean (T4 \texttt{sm\_75})}
+{\large\textbf{Kernel 5: Chunkwise-Parallel GDN Prefill (\texttt{gdn\_prefill})}} \hfill \textbf{NVIDIA L4 (\texttt{sm\_89})}
 \vspace{2pt}\hrule\vspace{5pt}
 
-\textbf{1. Algorithm \& Turing Hardware Constraints.}
-Following the WY chunkwise-parallel formulation ($C=64$, $D=128$, $H=16$), each sequence is split into $N = BH\lceil T/64\rceil$ chunks. Standard PyTorch (\texttt{solve\_triangular}) triggers slow FP32 MAGMA \texttt{trsm}, while monolithic Triton tiles ($64\times 128$) spill registers on Turing \texttt{sm\_75}. Our final pipeline splits the computation across custom CUDA C++, SMEM-fused WMMA Tensor Cores, and cuBLAS FP16 batched GEMMs:
+\textbf{1. Algorithm.}
+Following the WY chunkwise-parallel formulation ($C=64$, $D=128$, $H=16$), each sequence is split into $N = BH\lceil T/64\rceil$ chunks. The work is split across custom CUDA C++ WMMA kernels and cuBLAS batched GEMMs:
 
 \textbf{2. Final Fused CUDA + cuBLAS Pipeline (\texttt{gdn\_prefill.py} + \texttt{kernels.cu}).}
 \begin{itemize}
-\item \textbf{Stage 1 — Fused Prep \& Decay (\texttt{fused\_prep\_decay\_64\_kernel}):} 128 threads/chunk compute $q,k$ L2-norms, $g,\beta$, and 64-step prefix cumsum $g_c$ via 2-warp \texttt{\_\_shfl\_up\_sync}, emitting FP16 $q,k,q_d,k_d,k_\beta$, and packed \texttt{rhs}$=[v_\beta, k_{\beta}e^{g_c}]$ ($[N,64,256]$) in one HBM pass without intermediate buffers.
-\item \textbf{Stage 2 — Fused SMEM Gram + WMMA Triangular Inverse (\texttt{fused\_kkt\_tri\_inv\_64\_kernel}):} Computes only the 10 lower-triangular $16\times 16$ WMMA blocks of $L = k_\beta k^\top \odot e^{g_c - g_c^\top}$ directly into $22.8\text{ KB}$ union SMEM (eliminating the full $A_{\text{raw}}$ GEMM and global HBM round-trip), inverts four $16\times 16$ diagonals in FP32 registers, executes Phase 2/3 merge via FP16 \texttt{wmma::mma\_sync}, and calls cuBLAS \texttt{bmm} for $u,w = (I+L)^{-1}\text{rhs}$.
-\item \textbf{Stage 3 — $V_{\text{BLK}}=64$ WMMA Inter-Chunk Recurrence (\texttt{chunk\_fwd\_h\_wmma\_kernel}):} Grid $(2, BH)$ ($V_{\text{BLK}}=64$, union SMEM $45\text{ KB}$) holds 4 FP32 \texttt{wmma::accumulator} tiles per warp across $S[128,64]$, halving $w$ and $k_d$ HBM reads vs $V_{\text{BLK}}=32$ while looping across chunks to emit $h_{\text{all}}$ and $v_{\text{new}}$ in FP16.
+\item \textbf{Stage 1: prep and decay} (\texttt{fused\_prep\_decay\_64}): 128 threads per chunk compute the $q,k$ norms, $g$, $\beta$ and the prefix sum $g_c$, and write \texttt{fp16} $\hat q$, $\hat k$, $\hat q\,e^{g_c}$, the right-hand side $[\beta v,\ \beta \hat k e^{g_c}]$ ($[N,64,256]$), and \texttt{fp32} $\beta$, $g_c$. Scaled copies of $\hat k$ are not stored; later stages apply the scale in shared memory.
+\item \textbf{Stage 2: Gram matrix and triangular inverse} (\texttt{fused\_kkt\_tri\_inv\_64}): loads $\hat k$, scales it by $\beta$ into shared memory, forms only the 10 lower-triangular $16\times16$ WMMA blocks, inverts the four diagonal blocks in \texttt{fp32} and merges them with WMMA; cuBLAS \texttt{bmm} then solves for $u,w$.
+\item \textbf{Stage 3: inter-chunk recurrence} (\texttt{chunk\_fwd\_h\_wmma}): keeps $S$ in \texttt{fp32} WMMA accumulators across chunks and applies $e^{g_{\mathrm{last}}-g_c}$ to $\hat k$ in shared memory. Grid $(4,BH)$ with 32 value columns per block when $BH\le32$ (more blocks, to occupy the SMs); otherwise grid $(2,BH)$ with 64 columns (half the reads of $w$ and $\hat k$).
 \item \textbf{Stage 4 — Fused Causal $qk^\top$ + Output (\texttt{fused\_causal\_qk\_64\_kernel} + cuBLAS + \texttt{cast\_transpose\_o\_kernel}):} Computes only the 10 lower-triangular $16\times 16$ WMMA blocks of $\mathrm{tril}(q k^\top \odot e^{g_c - g_c^\top})$ in $22.8\text{ KB}$ SMEM (dropping the $qk_{\text{raw}}$ GEMM and global round-trip), forms $o = \mathrm{bmm}(q_d, h_{\text{all}}) + \mathrm{attn}\,v_{\text{new}}$, and writes contiguous \texttt{bf16} $[B,T,H,D]$.
 \end{itemize}
 
-\textbf{3. Verified Results (\texttt{evaluate.py} non-\texttt{--quick}, T4 \texttt{sm\_75}).}
-All 10 correctness cases pass ($\text{rel\_}L_2 \le 1.89\times 10^{-3}$ for $o$, $\le 5.30\times 10^{-4}$ for state).
+\textbf{Measured speedups (official \texttt{evaluate.py}, L4).} L4-PENDING.
 
-\vspace{1pt}
-\begin{center}\small
-\begin{tabular}{lrrrr}
-\toprule
-Shape ($B\times T$) & Baseline (ms) & Submission (ms) & Speedup & Output Rel.\ $L_2$ \\
-\midrule
-$1\times 4096$  &  22.0908 &  2.9610 & 7.46$\times$ & $1.67\times 10^{-3}$ \\
-$4\times 2048$  &  37.7561 &  6.1552 & 6.13$\times$ & $1.66\times 10^{-3}$ \\
-$1\times 16384$ & 101.0799 & 11.5917 & 8.72$\times$ & $1.65\times 10^{-3}$ \\
-\bottomrule
-\end{tabular}
-\end{center}
+\textbf{Credit.} Chunkwise (WY) formulation from Yang et al. (ICLR 2025) and \texttt{flash-linear-attention} (algorithmic reference); batched GEMMs are cuBLAS via PyTorch. Kernel code is our own.
 \end{document}

@@ -9,32 +9,23 @@
 \setlist[itemize]{leftmargin=1.3em, itemsep=1.5pt, topsep=2pt, parsep=0pt}
 \begin{document}
 
-{\large\textbf{Kernel 4: Recurrent Gated DeltaNet Decode (\texttt{gdn\_decode})}} \hfill \textbf{5.16$\times$ Geomean (T4 \texttt{sm\_75})}
+{\large\textbf{Kernel 4: Gated DeltaNet Decode (\texttt{gdn\_decode})}} \hfill \textbf{NVIDIA L4 (\texttt{sm\_89})}
 \vspace{2pt}\hrule\vspace{5pt}
 
-\textbf{1. Recurrence \& Memory Roofline.}
-For $H=16$ heads and $D=128$, \texttt{gdn\_decode} L2-normalizes $q, k$, computes decay $\alpha=\exp(-\exp(A_{\log})\,\mathrm{softplus}(a+\Delta b))$ and $\beta=\sigma(b)$, updates $S \in \mathbb{R}^{B\times H\times 128\times 128}$ (\texttt{fp32}) via $S \leftarrow \alpha S + k\otimes \beta(v - k^\top(\alpha S))$, and outputs $o = q^\top S$. Every step reads and writes $536.9\text{ MB}$ of \texttt{fp32} state at $B=256$, making the kernel strictly HBM-bandwidth-bound ($\sim 1.7\text{ ms}$ theoretical T4 floor at $320\text{ GB/s}$).
+\textbf{1. What it computes.} One recurrence step per sequence: L2-normalise $q,k$; decay $\alpha=\exp(-e^{A_{\log}}\,\mathrm{softplus}(a+\Delta t))$; $\beta=\sigma(b)$; $S\leftarrow\alpha S + k\,\beta(v-k^\top\alpha S)^\top$ in place on the \texttt{fp32} state $[B,16,128,128]$; output $o=S^\top q$. Specialised for $D=128$. The cost is memory traffic on $S$: 1\,MiB read and 1\,MiB written per sequence.
 
-\textbf{2. Final Kernel Design (\texttt{gdn\_decode\_kernel\_impl<FROM\_QZBA>}).}
+\textbf{2. Work division, chosen by batch size.} Both paths read and write every element of $S$ exactly once and keep it in registers in between. All arithmetic on $S$ is \texttt{fp32}.
 \begin{itemize}
-\item \textbf{Split-$K$ + V-tiling for $B=1$ occupancy:} Grid is $(4, H, B)$ ($4$ column tiles of $32$ columns each $\times 16$ heads $= 64$ blocks even at $B=1$, saturating T4's 40 SMs). Each block uses 2 warps (64 threads), split across $K$: warp 0 owns $k \in [0,64)$ and warp 1 owns $k \in [64,128)$.
-\item \textbf{Full-warp coalescing \& register-resident $S$:} Within a warp, lane $l \in [0,31]$ owns column $v_{\text{tile}}\cdot 32 + l$ and holds all 64 \texttt{fp32} entries $S[k,v]$ in registers (\texttt{s\_reg[64]}). All 32 lanes read and write contiguous 128-byte cache lines per $k$-row, reading and writing global state \textbf{exactly once}.
-\item \textbf{Shared $q/k$ L2-norm \& two-warp partial reduction:} Threads load $q,k$ once, warp-reduce $\|q\|^2,\|k\|^2$, scale $q$ by $(128)^{-1/2}\|q\|_2^{-1}$ and $k$ by $\|k\|_2^{-1}$ into SMEM \texttt{s\_q}/\texttt{s\_k}, compute $\alpha S$ and partial $k^\top(\alpha S)$ in registers, merge the two $K$-halves in SMEM to form $\delta = \beta(v - kv)$, update $S$ in registers+HBM, and emit $o = q^\top S_{\text{new}}$.
+\item $B<16$ (occupancy-bound): grid $(4,H,B)$, 64 threads. Each block owns 32 value columns, giving 64 blocks even at $B=1$. Two warps split the $k$ rows; a lane holds 64 state entries for one column, so a warp's accesses coalesce. The two halves of $k^\top\alpha S$ are merged in shared memory.
+\item $B\ge16$ (bandwidth-bound): grid $(H,B)$, 256 threads. Each of 8 warps owns 16 $k$ rows and all 128 value columns. A lane holds four adjacent columns, so state moves with 128-bit (\texttt{float4}) loads and stores. $\|q\|^2,\|k\|^2$ and the column reductions are combined once per head in shared memory.
 \end{itemize}
 
-\textbf{3. Verified Results (\texttt{evaluate.py} non-\texttt{--quick}, T4 \texttt{sm\_75}).}
-At $B=256$, $2.5429\text{ ms}$ sustains $211\text{ GB/s}$ on state alone ($422\text{ GB/s}$ effective with state R+W). All 11 correctness cases pass ($\text{rel\_}L_2 \le 1.27\times 10^{-5}$ for $o$, $\le 5.21\times 10^{-8}$ for state).
+\textbf{3. Fusion.} Norms, decay, gate, state update and output are one kernel. In the backbone the same code reads $a,b$ directly from the packed projection output (\texttt{FROM\_QZBA}), so no split or copy runs first.
 
-\vspace{2pt}
-\begin{center}\small
-\begin{tabular}{rrrrr}
-\toprule
-Batch $B$ & Baseline (ms) & Submission (ms) & Speedup & Rel.\ $L_2$ \\
-\midrule
-1   &  0.0881 & 0.0131 & 6.71$\times$ & $0.0$ \\
-32  &  1.4906 & 0.3244 & 4.59$\times$ & $9.5\times 10^{-6}$ \\
-256 & 11.3456 & 2.5429 & 4.46$\times$ & $1.27\times 10^{-5}$ \\
-\bottomrule
-\end{tabular}
-\end{center}
+\textbf{Measured speedups (official \texttt{evaluate.py}, L4).} L4-PENDING.
+
+\textbf{Current limit.} State bandwidth at large $B$.
+
+\textbf{Credit.} Recurrence from Yang et al., Gated Delta Networks (ICLR 2025). Kernel code is our own.
+
 \end{document}
