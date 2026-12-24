@@ -1,0 +1,13 @@
+\begin{center}\small
+\begin{tabular}{lrrrrrr}
+\toprule
+\texttt{evaluate.py} scenario & T4 base ms & T4 ours ms & T4 speedup & L40S base ms & L40S ours ms & L40S speedup \\
+\midrule
+\texttt{prefill\_b1\_t4096} & 2559.9 & 333.65 & 7.71$\times$ & 210.9 & 37.10 & 5.68$\times$ \\
+\texttt{prefill\_b8\_t512} & 2429.4 & 309.34 & 7.89$\times$ & 152.6 & 34.14 & 4.47$\times$ \\
+\texttt{decode\_b1\_ctx512} & 44.2 & 3.98 & 11.14$\times$ & 18.0 & 1.50 & 12.44$\times$ \\
+\texttt{decode\_b32\_ctx256} & 101.6 & 14.33 & 7.07$\times$ & 19.3 & 4.13 & 4.67$\times$ \\
+geomean &  &  & 8.32$\times$ &  &  & 6.20$\times$ \\
+\bottomrule
+\end{tabular}
+\end{center}

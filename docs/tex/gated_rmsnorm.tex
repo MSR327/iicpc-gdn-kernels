@@ -9,7 +9,7 @@
 \setlist[itemize]{leftmargin=1.3em, itemsep=1.5pt, topsep=2pt, parsep=0pt}
 \begin{document}
 
-{\large\textbf{Kernel 3: Fused Gated RMSNorm (\texttt{gated\_rmsnorm})}} \hfill \textbf{8.80$\times$ Geomean (T4 \texttt{sm\_75})}
+{\large\textbf{Kernel 3: Fused Gated RMSNorm (\texttt{gated\_rmsnorm})}} 
 \vspace{2pt}\hrule\vspace{5pt}
 
 \textbf{1. Problem \& Memory Bottleneck.}
@@ -19,24 +19,12 @@ GDN output heads undergo a fused RMSNorm + SiLU-gated scaling over $D=128$: $y_i
 \begin{itemize}
 \item \textbf{Warp-aligned 4-element-per-lane layout ($D=128$):} Each warp of 32 threads handles one full row ($4$ elements per lane). Every lane loads 4 \texttt{bf16} values of $x$ and $z$ via 64-bit \texttt{uint2} loads and its 4 \texttt{fp32} weights via one 128-bit \texttt{\_\_ldg(float4*)} load.
 \item \textbf{Register-only warp reduction:} After converting $x,z$ to FP32 registers, partial sum-of-squares across the 4 elements is reduced across all 32 lanes in 5 \texttt{\_\_shfl\_xor\_sync} steps with zero shared memory and zero \texttt{\_\_syncthreads()}.
-\item \textbf{Adaptive occupancy scheduling:} For small row counts ($N \le 4096$), 1 warp per block (32 threads) maximizes grid parallelism across T4's 40 SMs; for $N > 4096$, 4 warps per block (128 threads) improves instruction scheduling and amortizes launch overhead.
+\item \textbf{Block size:} one warp per block for $N\le64$ (more blocks, to spread small inputs over the SMs); otherwise four rows per 128-thread block to reduce block scheduling overhead.
 \item \textbf{Fused FP32 epilogue:} Computes $r = \mathrm{rsqrtf}(\mathrm{mean}(x^2)+\varepsilon)$ and $\mathrm{SiLU}(z) = z / (1+\exp(-z))$ in FP32 registers, writing \texttt{bf16} $y$ once via a 64-bit \texttt{uint2} store.
 \end{itemize}
 
-\textbf{3. Verified Results (\texttt{evaluate.py} non-\texttt{--quick}, T4 \texttt{sm\_75}).}
-At $N=262144$ ($201.3\text{ MB}$ total $x,z$ read + $y$ write), $0.7823\text{ ms}$ achieves $257\text{ GB/s}$ ($\sim 80\%$ of T4 DRAM peak). All 16 correctness cases pass ($\text{rel\_}L_2 \le 9.62\times 10^{-6}$).
+\textbf{3. Results on the official scoring shapes.} L4 timing was not available, so these are from a T4 and an L40S (same \texttt{sm\_89} architecture as the L4). All correctness cases pass (relative $L_2$ below $10^{-5}$).
+\input{tables/gated_rmsnorm.tex}
 
-\vspace{2pt}
-\begin{center}\small
-\begin{tabular}{rrrrr}
-\toprule
-Rows $N$ & Baseline (ms) & Submission (ms) & Speedup & Rel.\ $L_2$ \\
-\midrule
-16     & 0.0323 & 0.0046 &  6.95$\times$ & $0.0$ \\
-4096   & 0.1096 & 0.0180 &  6.10$\times$ & $0.0$ \\
-65536  & 2.3880 & 0.2023 & 11.80$\times$ & $9.62\times 10^{-6}$ \\
-262144 & 9.3757 & 0.7823 & 11.98$\times$ & $9.0\times 10^{-6}$ \\
-\bottomrule
-\end{tabular}
-\end{center}
+\textbf{Credit.} Kernel code is our own.
 \end{document}

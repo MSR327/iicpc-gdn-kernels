@@ -9,7 +9,7 @@
 \setlist[itemize]{leftmargin=1.3em, itemsep=1.5pt, topsep=2pt, parsep=0pt}
 \begin{document}
 
-{\large\textbf{Kernel 4: Gated DeltaNet Decode (\texttt{gdn\_decode})}} \hfill \textbf{NVIDIA L4 (\texttt{sm\_89})}
+{\large\textbf{Kernel 4: Gated DeltaNet Decode (\texttt{gdn\_decode})}} 
 \vspace{2pt}\hrule\vspace{5pt}
 
 \textbf{1. What it computes.} One recurrence step per sequence: L2-normalise $q,k$; decay $\alpha=\exp(-e^{A_{\log}}\,\mathrm{softplus}(a+\Delta t))$; $\beta=\sigma(b)$; $S\leftarrow\alpha S + k\,\beta(v-k^\top\alpha S)^\top$ in place on the \texttt{fp32} state $[B,16,128,128]$; output $o=S^\top q$. Specialised for $D=128$. The cost is memory traffic on $S$: 1\,MiB read and 1\,MiB written per sequence.
@@ -22,7 +22,9 @@
 
 \textbf{3. Fusion.} Norms, decay, gate, state update and output are one kernel. In the backbone the same code reads $a,b$ directly from the packed projection output (\texttt{FROM\_QZBA}), so no split or copy runs first.
 
-\textbf{Measured speedups (official \texttt{evaluate.py}, L4).} L4-PENDING.
+\textbf{3. Results on the official scoring shapes.} L4 timing was not available, so these are from a T4 and an L40S (same \texttt{sm\_89} architecture as the L4). Correctness passes the official evaluator.
+\input{tables/gdn_decode.tex}
+
 
 \textbf{Current limit.} State bandwidth at large $B$.
 

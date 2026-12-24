@@ -7,7 +7,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parent
 STARTER_DIR = REPO / "starter_kit" / "gdn_kernel_challenge"
 SUBMISSION_DIR = REPO / "my_submission"
-OUT_DIR = REPO / "results" / "l4"
+OUT_DIR = REPO / "results" / "modal"
 GPU_TYPE = os.environ.get("MODAL_GPU", "L4")
 
 image = (

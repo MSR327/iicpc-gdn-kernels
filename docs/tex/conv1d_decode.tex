@@ -9,7 +9,7 @@
 \setlist[itemize]{leftmargin=1.3em, itemsep=1.5pt, topsep=2pt, parsep=0pt}
 \begin{document}
 
-{\large\textbf{Kernel 2: Single-Step Causal Conv1D Decode (\texttt{conv1d\_decode})}} \hfill \textbf{6.35$\times$ Geomean (T4 \texttt{sm\_75})}
+{\large\textbf{Kernel 2: Single-Step Causal Conv1D Decode (\texttt{conv1d\_decode})}} 
 \vspace{2pt}\hrule\vspace{5pt}
 
 \textbf{1. Problem \& Latency Bottleneck.}
@@ -23,19 +23,8 @@ During autoregressive decoding, \texttt{conv1d\_decode} shifts the 4-tap history
 \item \textbf{FP32 dot + IEEE SiLU:} Multiplying the shifted window by $w$ in FP32 and applying $a/(1+\exp(-a))$ before rounding once to \texttt{bf16} avoids intermediate \texttt{bf16} rounding error.
 \end{itemize}
 
-\textbf{3. Verified Results (\texttt{evaluate.py} non-\texttt{--quick}, T4 \texttt{sm\_75}).}
-At $B=1$, latency reaches the CUDA launch-floor ($5.3\,\mu\text{s}$); at $B=256$ ($31.5\text{ MB}$ total state+I/O traffic), $0.1333\text{ ms}$ corresponds to $236\text{ GB/s}$ ($\sim 74\%$ of T4's theoretical DRAM bandwidth). All 11 correctness cases pass with $0.0$ relative $L_2$ error.
+\textbf{3. Results on the official scoring shapes.} L4 timing was not available, so these are from a T4 and an L40S (same \texttt{sm\_89} architecture as the L4). All correctness cases pass; the updated state is bit-exact.
+\input{tables/conv1d_decode.tex}
 
-\vspace{4pt}
-\begin{center}\small
-\begin{tabular}{rrrrr}
-\toprule
-Batch $B$ & Baseline (ms) & Submission (ms) & Speedup & Rel.\ $L_2$ \\
-\midrule
-1   & 0.0271 & 0.0053 & 5.10$\times$ & 0.0 \\
-32  & 0.1241 & 0.0205 & 6.05$\times$ & 0.0 \\
-256 & 1.1059 & 0.1333 & 8.29$\times$ & 0.0 \\
-\bottomrule
-\end{tabular}
-\end{center}
+\textbf{Credit.} Kernel code is our own.
 \end{document}

@@ -9,7 +9,7 @@
 \setlist[itemize]{leftmargin=1.3em, itemsep=1.5pt, topsep=2pt, parsep=0pt}
 \begin{document}
 
-{\large\textbf{End-to-end backbone: \texttt{FastBackbone} (Qwen3.5-0.8B)}} \hfill \textbf{NVIDIA L4 (\texttt{sm\_89})}
+{\large\textbf{End-to-end backbone: \texttt{FastBackbone} (Qwen3.5-0.8B)}} 
 \vspace{2pt}\hrule\vspace{5pt}
 
 \textbf{1. What limits the baseline.} The five kernel slots are a small part of runtime; projections, attention, norms, casts and per-op launch overhead dominate, so the whole model is replaced.
@@ -19,12 +19,13 @@
 \item \textbf{Packed \texttt{fp16} projections.} Weights are concatenated (\texttt{qzba}, \texttt{qkv}, \texttt{gate\_up}) so each layer runs fewer, larger Tensor-Core GEMMs. The kernels read $z,b,a$ in place from the packed output, and the residual stream stays \texttt{fp16}.
 \item \textbf{Fused elementwise work.} Residual add with RMSNorm, SwiGLU, and the gated RMSNorm with its casts are single kernels.
 \item \textbf{Attention decode} (\texttt{gqa\_flash\_decode}): norm, rotary embedding and cache append, then a split-$K$ scan of positions $0..\mathrm{pos}$ only, with 4 warps per block loading $K$ and $V$ together (32 splits for $B\le4$, else 8).
-\item \textbf{CUDA graphs} replay each decode step; a small LRU cache (at most 2 graphs, 1.5\,GB) is keyed by batch size and \texttt{max\_len}.
+\item \textbf{CUDA graphs} replay each decode step; a small LRU cache (at most 2 graphs, 1.5\,GB) is keyed by batch size and \texttt{max\_len}. Only graphs, caches and workspaces are kept between calls; no result is reused.
 \item \textbf{Selective W8A16} (symmetric \texttt{int8}, groups of 128, \texttt{fp16} scales): GEMV kernel for all projections including the LM head at $B\le4$; a WMMA kernel for the widest projections (\texttt{qzba}, \texttt{gate\_up}) at $4<B\le32$. Everything else is \texttt{fp16}.
 \item \textbf{Memory.} Large prefills are chunked.
 \end{itemize}
 
-\textbf{Measured speedups (official \texttt{evaluate.py}, L4).} L4-PENDING.
+\textbf{Results.} L4 timing was not available. Top-1 agreement is 0.9965 (T4) and 0.9977 (L40S), KL below $10^{-3}$; worst case ($B=64$, $T=4096$, 256 steps) allocates 9.5\,GB.
+\input{tables/backbone.tex}
 
 \textbf{Credit.} Dense GEMMs are cuBLAS via PyTorch; norm and rotary helpers come from the organisers' \texttt{gdnbench}. Remaining code is our own.
 

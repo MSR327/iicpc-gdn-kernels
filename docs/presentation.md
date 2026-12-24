@@ -4,7 +4,7 @@
 The five slots are a small part of end-to-end runtime, so the backbone is replaced: packed `fp16` projections, fused elementwise kernels, CUDA-graph decode, split-K attention decode and selective W8A16.
 
 ## 2. Results
-Speed on L4: **L4-PENDING**. Correctness (official `evaluate.py`, L40S): all kernel cases pass, top-1 0.9977, KL mean 7.43e-04. Worst-case memory 9.5 GB peak allocated.
+L4 speed was not measured (no L4 was available). `evaluate.py` end to end: 8.32x on a T4, 6.20x on an L40S. Correctness (official `evaluate.py`, L40S): all kernel cases pass, top-1 0.9977, KL mean 7.43e-04. Worst-case memory 9.5 GB peak allocated.
 
 ## 3. Current designs
 - `gdn_prefill`: chunkwise form, 64-token chunks; scaled copies of the key are formed in shared memory instead of stored; recurrence grid widens when `B*H <= 32`.
