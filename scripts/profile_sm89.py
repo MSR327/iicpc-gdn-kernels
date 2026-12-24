@@ -44,8 +44,7 @@ def profile_gdn_prefill(sub_mod, P, B, T):
     q_h = torch.empty((B, H, T_pad, D), device="cuda", dtype=torch.float16)
     k_h = torch.empty_like(q_h)
     qd = torch.empty_like(q_h)
-    kd = torch.empty_like(q_h)
-    kb = torch.empty_like(q_h)
+    beta_all = torch.empty((N, CHUNK), device="cuda", dtype=torch.float32)
     rhs = torch.empty((N, CHUNK, 2 * D), device="cuda", dtype=torch.float16)
     gc_all = torch.empty((N, CHUNK), device="cuda", dtype=torch.float32)
     gc_last = torch.empty((BH, n_chunks), device="cuda", dtype=torch.float32)
@@ -60,11 +59,11 @@ def profile_gdn_prefill(sub_mod, P, B, T):
     o_h = torch.empty((N, CHUNK, D), device="cuda", dtype=torch.float16)
 
     t_prep = time_ms(lambda: sub_mod._fused_prep_decay_64(
-        qkv, a, b, A_log, dt_bias, q_h, k_h, qd, kd, kb, rhs, gc_all, gc_last, B, T, T_pad, n_chunks, H, D
+        qkv, a, b, A_log, dt_bias, q_h, k_h, qd, rhs, beta_all, gc_all, gc_last, B, T, T_pad, n_chunks, H, D
     ))
-    t_inv = time_ms(lambda: sub_mod._fused_kkt_tri_inv_64(kb, k_h, gc_all, A_inv, N))
+    t_inv = time_ms(lambda: sub_mod._fused_kkt_tri_inv_64(k_h, beta_all, gc_all, A_inv, N))
     t_uw = time_ms(lambda: torch.bmm(A_inv, rhs, out=uw))
-    t_h = time_ms(lambda: sub_mod._chunk_fwd_h_wmma(uw, kd, gc_last, h_all, vn, state_out, BH, T_pad, n_chunks))
+    t_h = time_ms(lambda: sub_mod._chunk_fwd_h_wmma(uw, k_h, gc_all, gc_last, h_all, vn, state_out, BH, T_pad, n_chunks))
     t_qk = time_ms(lambda: sub_mod._fused_causal_qk_64(q_h, k_h, gc_all, attn, N))
     t_o1 = time_ms(lambda: torch.bmm(qd.view(N, CHUNK, D), h_all, out=o_h))
     t_o2 = time_ms(lambda: o_h.baddbmm_(attn, vn))
@@ -73,7 +72,7 @@ def profile_gdn_prefill(sub_mod, P, B, T):
 
     # Also test old cuBLAS A_raw + tri_inv_64 + qk_raw + causal_decay for comparison
     A_raw = torch.empty((N, CHUNK, CHUNK), device="cuda", dtype=torch.float16)
-    t_bmm_kkt = time_ms(lambda: torch.bmm(kb.view(N, CHUNK, D), k_h.view(N, CHUNK, D).transpose(1, 2), out=A_raw))
+    t_bmm_kkt = time_ms(lambda: torch.bmm(k_h.view(N, CHUNK, D), k_h.view(N, CHUNK, D).transpose(1, 2), out=A_raw))
     t_tri_only = time_ms(lambda: sub_mod._tri_inv_64(A_raw, gc_all, A_inv, N))
     t_bmm_qk = time_ms(lambda: torch.bmm(q_h.view(N, CHUNK, D), k_h.view(N, CHUNK, D).transpose(1, 2), out=A_raw))
     t_cdec = time_ms(lambda: sub_mod._causal_decay_fp16(A_raw, gc_all, attn, N))
