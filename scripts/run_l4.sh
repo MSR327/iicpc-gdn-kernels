@@ -24,7 +24,7 @@ export PYTHONPATH="$PWD" PYTHONUNBUFFERED=1
 SUB="$ROOT/my_submission"
 
 python3 evaluate.py "$SUB" --out "$OUT/eval_v7.json" 2>&1 | tee "$OUT/eval_v7.log"
-python3 "$ROOT/scripts/l4_score_bench.py" "$SUB" --out "$OUT/score_v7.json" 2>&1 | tee "$OUT/score_v7.log"
+python3 "$ROOT/scripts/l4_score_bench.py" "$SUB" --skip-baseline-e2e --out "$OUT/score_v7.json" 2>&1 | tee "$OUT/score_v7.log"
 python3 "$ROOT/scripts/stress.py" "$SUB" --out "$OUT/stress_v7.json" 2>&1 | tee "$OUT/stress_v7.log"
 
 tar -czf "$ROOT/l4_results.tar.gz" -C "$ROOT/results" l4_direct
