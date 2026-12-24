@@ -1,0 +1,41 @@
+{
+  "gpu": "Tesla T4",
+  "cases": [
+    {
+      "B": 1,
+      "T": 4096,
+      "steps": 256,
+      "finite": true,
+      "peak_alloc_mb": 2609,
+      "peak_reserved_mb": 5908,
+      "seconds": 1.8
+    },
+    {
+      "B": 64,
+      "T": 4096,
+      "steps": 256,
+      "finite": true,
+      "peak_alloc_mb": 9521,
+      "peak_reserved_mb": 9994,
+      "seconds": 36.5
+    },
+    {
+      "B": 64,
+      "T": 1024,
+      "steps": 32,
+      "finite": true,
+      "peak_alloc_mb": 7110,
+      "peak_reserved_mb": 7582,
+      "seconds": 7.6
+    },
+    {
+      "B": 1,
+      "T": 1,
+      "steps": 256,
+      "finite": true,
+      "peak_alloc_mb": 4276,
+      "peak_reserved_mb": 4784,
+      "seconds": 1.3
+    }
+  ]
+}
