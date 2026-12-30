@@ -1,0 +1,96 @@
+{
+  "gpu": "NVIDIA L40S",
+  "cases": [
+    {
+      "B": 1,
+      "T": 4096,
+      "D": 32,
+      "top1": 1.0,
+      "top1_strict": 1.0,
+      "positions": 32,
+      "mismatches": 0,
+      "kl_mean": 6.736475143039061e-07,
+      "kl_max": 8.764714868201284e-06,
+      "finite": true,
+      "passed": true
+    },
+    {
+      "B": 4,
+      "T": 4096,
+      "D": 32,
+      "top1": 1.0,
+      "top1_strict": 1.0,
+      "positions": 128,
+      "mismatches": 0,
+      "kl_mean": 1.0682962610214074e-06,
+      "kl_max": 4.2439392366334476e-05,
+      "finite": true,
+      "passed": true
+    },
+    {
+      "B": 8,
+      "T": 4096,
+      "D": 32,
+      "top1": 1.0,
+      "top1_strict": 1.0,
+      "positions": 256,
+      "mismatches": 0,
+      "kl_mean": 1.1667908531437442e-06,
+      "kl_max": 9.74725451002446e-05,
+      "finite": true,
+      "passed": true
+    },
+    {
+      "B": 16,
+      "T": 1024,
+      "D": 32,
+      "top1": 0.998046875,
+      "top1_strict": 0.96875,
+      "positions": 512,
+      "mismatches": 1,
+      "kl_mean": 0.0006111245934147991,
+      "kl_max": 0.0049256636277068,
+      "finite": true,
+      "passed": true
+    },
+    {
+      "B": 33,
+      "T": 1000,
+      "D": 16,
+      "top1": 0.9943181872367859,
+      "top1_strict": 0.9810606241226196,
+      "positions": 528,
+      "mismatches": 3,
+      "kl_mean": 0.0005035239592976089,
+      "kl_max": 0.002484209187030788,
+      "finite": true,
+      "passed": true
+    },
+    {
+      "B": 64,
+      "T": 1024,
+      "D": 32,
+      "top1": 0.99853515625,
+      "top1_strict": 0.98486328125,
+      "positions": 2048,
+      "mismatches": 3,
+      "kl_mean": 0.0005233961745755508,
+      "kl_max": 0.002438898729945769,
+      "finite": true,
+      "passed": true
+    },
+    {
+      "B": 64,
+      "T": 4096,
+      "D": 8,
+      "top1": 1.0,
+      "positions": 512,
+      "mismatches": 0,
+      "kl_mean": 1.846575958904826e-06,
+      "kl_max": 0.00016411584139681057,
+      "finite": true,
+      "base_in_slices": 8,
+      "passed": true
+    }
+  ]
+}

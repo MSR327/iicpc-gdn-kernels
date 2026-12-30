@@ -9,6 +9,7 @@ Speed on the scoring GPU (L4) has not been measured: no L4 was available. On a T
 Correctness and memory were checked on an NVIDIA L40S (same `sm_89` architecture, `torch==2.14.0`, CUDA 13.0):
 
 - Official `evaluate.py`: all five kernels pass every case, including the recorded real activations; end-to-end top-1 agreement 0.9977 on `dev_test_set.json` (4 of 1,712 positions differ, KL mean 7.43e-04). Report: `results/l40s/eval_v7_l40s.json`.
+- Batches larger than the development set, up to B=64, T=4096: top-1 agreement 0.994 to 1.0 in every case (`scripts/check_large.py`, report `results/l40s/check_large_l40s.json`).
 - Worst case (B=64, T=4096, 256 decode steps): 9.5 GB peak allocated. Report: `results/l40s/stress_v7_l40s.json`.
 
 L40S timings are not the score: it is a faster GPU than the L4.
