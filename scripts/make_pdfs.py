@@ -49,7 +49,7 @@ def main():
         (out / f"{k}.tex").write_text(table(head, rows))
 
     # Backbone: evaluate.py scenarios (the only run with a baseline on every GPU)
-    ev = [("T4", load("results/t4_v7/eval_v7.json")), ("L40S", load("results/l40s/eval_v7_l40s.json"))]
+    ev = [("T4", load("results/t4_v7/eval_v7.json")), ("L40S", load("results/l40s/recheck_eval_l40s.json"))]
     head = [r"\texttt{evaluate.py} scenario"] + [f"{n} {c}" for n, _ in ev for c in ("base ms", "ours ms", "speedup")]
     rows = []
     for i, t in enumerate(ev[0][1]["e2e"]["timing"]):

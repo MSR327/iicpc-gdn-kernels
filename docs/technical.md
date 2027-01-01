@@ -8,12 +8,12 @@ IICPC Winter AI Hackathon, GPU optimisation track. Mallareddy Gari Sri Shanth Re
 
 | Part | T4 | L40S |
 |---|---|---|
-| `conv1d_prefill` | 21.5x | 26.3x |
+| `conv1d_prefill` | 21.5x | 26.4x |
 | `conv1d_decode` | 6.6x | 4.3x |
-| `gdn_prefill` | 7.1x | 9.3x |
+| `gdn_prefill` | 7.1x | 8.3x |
 | `gdn_decode` | 5.5x | 4.8x |
 | `gated_rmsnorm` | 8.8x | 6.1x |
-| End to end | 8.32x | 6.20x |
+| End to end | 8.32x | 6.06x |
 
 Correctness: all kernel cases pass. Top-1 agreement is 0.9965 (T4) and 0.9977 (L40S), above the 0.98 limit, and 0.994 to 1.0 on larger batches up to B=64, T=4096 (L40S). Peak memory is 9.5 GB in the worst case.
 
