@@ -1,14 +1,12 @@
 # Gated DeltaNet kernels and backbone for Qwen3.5-0.8B
 
-Track B, GPU Inference Optimisation. Srishanth (MSR327), solo.
+IICPC Winter AI Hackathon, GPU optimisation track. Mallareddy Gari Sri Shanth Reddy, IIT Kharagpur.
 
-## Problem
-Make the five Gated DeltaNet kernels and the whole model fast on an NVIDIA L4, without the outputs leaving the organisers' tolerances.
+**Speed on the L4 is not measured.** I could not get one. All numbers below are from a Tesla T4 and an L40S.
 
-## Results
-I could not get an L4, so speed on the scoring GPU is not measured. These are speedups over the organisers' baseline from `evaluate.py`.
+## Results (speedup over the organisers' baseline, `evaluate.py`)
 
-| Part | Tesla T4 | L40S |
+| Part | T4 | L40S |
 |---|---|---|
 | `conv1d_prefill` | 21.5x | 26.3x |
 | `conv1d_decode` | 6.6x | 4.3x |
@@ -17,19 +15,18 @@ I could not get an L4, so speed on the scoring GPU is not measured. These are sp
 | `gated_rmsnorm` | 8.8x | 6.1x |
 | End to end | 8.32x | 6.20x |
 
-Top-1 agreement on the development set is 0.9965 on T4 and 0.9977 on L40S (needs 0.98). Larger batches, up to B=64 and T=4096, score 0.994 to 1.0 on L40S. Peak memory at B=64, T=4096, 256 decode steps is 9.5 GB.
+Correctness: all kernel cases pass. Top-1 agreement is 0.9965 (T4) and 0.9977 (L40S), above the 0.98 limit, and 0.994 to 1.0 on larger batches up to B=64, T=4096 (L40S). Peak memory is 9.5 GB in the worst case.
 
-## What made the difference
-- **The kernels alone were not enough.** Most of the runtime sits outside the five slots, so I replaced the backbone.
-- **`gdn_prefill`** uses the chunkwise form with 64-token chunks, in CUDA with tensor cores and cuBLAS.
-- **`gdn_decode`** picks one of two ways of dividing the work, depending on batch size.
-- **Attention decode** scans only the filled part of the KV cache.
-- **8-bit weights** are used only for selected decode layers at small batch sizes.
+## Design
+- **Own backbone.** Most of the time is spent outside the five kernel slots, so packed FP16 projections, fused elementwise kernels and CUDA Graph decode gave the end-to-end gain.
+- **`gdn_prefill`.** Chunkwise form with 64-token chunks: the state recurrence runs once per chunk on tensor cores instead of once per token.
+- **`gdn_decode`.** The state update stays in registers, with one read and one write of the state; the work is divided differently for small and large batches.
+- **Attention decode.** Only the filled part of the KV cache is scanned.
+- **8-bit weights** only where they paid off: some decode layers at small batch sizes.
 
 ## What did not work
-- A pure Triton `gdn_prefill` was slower than the baseline (0.21x to 0.37x) because registers spilled.
-- `W4A16` on the output layer fell to about 0.94 top-1 in long rollouts, below the 0.98 bar.
-- `W8A8` with `torch._int_mm` was slower than FP16.
+- Pure Triton `gdn_prefill`: slower than the baseline (0.21x to 0.37x), registers spilled.
+- 4-bit weights on the output layer: top-1 fell to about 0.94 on long rollouts.
+- `W8A8` with `torch._int_mm`: slower than FP16.
 
-## Reproduce
-See `README.md`. Method sheets for each kernel are in `my_submission/docs/`, raw reports in `results/`.
+Run steps are in `README.md`, per-kernel sheets in `my_submission/docs/`, raw reports in `results/`.
